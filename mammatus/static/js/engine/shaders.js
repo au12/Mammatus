@@ -752,12 +752,12 @@ void main() {
   float young = exp(-clamp(age / u_window, 0.0, 1.0) * 14.0);
   // the quad must contain every glow term, or its edges show as a square
   float halfQ = flashing ? halfG * 3.4 + 6.0 : halfG * (1.0 + 0.35 * young) + 3.0;
+  // a slight lean varies from bolt to bolt; the glyph is never mirrored, so every bolt reads as the same shape
   float tilt = (fract(a_r * 13.7) - 0.5) * 0.5;
-  float mirror = fract(a_r * 7.31) > 0.5 ? -1.0 : 1.0;
   vec2 q = a_corner * halfQ;                       // quad corner, device px, y up
   float c = cos(tilt), s = sin(tilt);
   vec2 g = vec2(c * q.x + s * q.y, -s * q.x + c * q.y) / halfG;
-  v_uv = vec2(g.x * mirror, g.y);
+  v_uv = g;
   v_px = q;
   v_half = halfG;
   v_age = clamp(age / u_window, 0.0, 1.0);

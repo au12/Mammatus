@@ -51,10 +51,14 @@ export function decodeChunk(buf) {
   return out;
 }
 
-// Signed distance field of a lightning-bolt glyph (R8, 0.5 on the outline, larger inside).
+// The bolt glyph: a thin stroke with two uneven kinks, tapering from a pointed top to a pointed tip
+// (24 px icon space, y down). The icon and legend paths in ui/icons.js and ui/legend.js are this outline.
+export const BOLT_OUTLINE = [[14.2, 2.4], [8.9, 8.2], [11.9, 9.6], [8.6, 14.4], [11.4, 15.6], [9.7, 21.6], [13.6, 14.9], [11.7, 13.7], [15.4, 8.7], [12.4, 7.3]];
+
+// Signed distance field of the bolt glyph (R8, 0.5 on the outline, larger inside).
 function boltSDF(gl) {
-  const P = [[13.2, 2.8], [5.8, 13.2], [11.2, 13.2], [9.8, 21.2], [17.2, 10.8], [11.8, 10.8]]; // 24 px icon space
-  const cx = 11.5, cy = 12, hs = 14;
+  const P = BOLT_OUTLINE;
+  const cx = 12, cy = 12, hs = 14.6;  // the bolt spans +-0.66 of the glyph box vertically (see BOLT_VS)
   const pts = P.map(([x, y]) => [((x - cx) / hs * 0.5 + 0.5) * SDF_N, ((y - cy) / hs * 0.5 + 0.5) * SDF_N]);
   const out = new Uint8Array(SDF_N * SDF_N);
   for (let j = 0; j < SDF_N; j++) {

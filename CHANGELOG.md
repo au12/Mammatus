@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.4 — 2026-11-28
+
+A sharper lightning bolt.
+
+### Changes
+- **A thinner, more jagged bolt.** The lightning glyph is redrawn as a slim stroke with two uneven kinks
+  that tapers from a pointed top to a pointed tip, closer to a real bolt than the old chunky zigzag. The
+  map, the legend's age ramp and the Lightning icons in the layers menu and point card all use it.
+- **Bolts no longer flip.** Half the strikes on the map used to be drawn mirrored. Every bolt now keeps the
+  same shape; only a slight lean still varies from one to the next.
+
 ## 1.3.3 — 2026-11-28
 
 The globe's seams and poles.

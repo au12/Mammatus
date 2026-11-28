@@ -23,15 +23,15 @@ function niceLabel(kind, canon, cmapId, raw) {
   return a >= 10 ? String(Math.round(d)) : a >= 1 ? String(Math.round(d * 10) / 10) : String(Math.round(d * 100) / 100);
 }
 
-const BOLT_PATH = "M13.2 2.8 5.8 13.2h5.4l-1.4 8 7.4-10.4h-5.4z";
-const BOLT = `<svg viewBox="0 0 24 24" width="15" height="15"><path d="${BOLT_PATH}" fill="#ffd36b" stroke="#ffb52e" stroke-width="1" stroke-linejoin="round"/></svg>`;
+const BOLT_PATH = "M14.2 2.4 8.9 8.2l3 1.4-3.3 4.8 2.8 1.2-1.7 6 3.9-6.7-1.9-1.2 3.7-5-3-1.4z";
+const BOLT = `<svg viewBox="0 0 24 24" width="15" height="15"><path d="${BOLT_PATH}" fill="#ffd36b" stroke="#ffb52e" stroke-width="0.7" stroke-linejoin="round"/></svg>`;
 // Newest strikes are the biggest and whitest; they shrink and redden with age (matches the map).
 const BOLT_RAMP = (() => {
   const steps = [[19, "#fffef4"], [15, "#ffec8f"], [12, "#ffb53a"], [9.5, "#ff7a2c"], [7.5, "#e0344f"]];
   let x = 0;
   const parts = steps.map(([size, color]) => {
-    const k = size / 24, tx = x - 5.4 * k, ty = (20 - size) / 2;
-    x += size * 0.62 + 7;
+    const k = size / 24, tx = x - 7.6 * k, ty = (20 - size) / 2;
+    x += size * 0.4 + 7;
     return `<path d="${BOLT_PATH}" transform="translate(${tx.toFixed(2)} ${ty.toFixed(2)}) scale(${k.toFixed(3)})" fill="${color}" stroke="rgba(4,6,12,.75)" stroke-width="${(1.4 / k).toFixed(2)}" stroke-linejoin="round" paint-order="stroke"/>`;
   });
   return `<svg viewBox="0 0 ${x.toFixed(1)} 20" height="18" preserveAspectRatio="xMinYMid meet" aria-hidden="true">${parts.join("")}</svg>`;
