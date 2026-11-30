@@ -19,6 +19,10 @@ import { Storm } from "./bolts.js";
 import { Ambience } from "./audio.js";
 import { onBattery } from "../power.js";
 
+// Up for a camera looking along `fwd` at heading `hd` (radians): square to the view and turning smoothly
+// with it through the zenith and the nadir, where world up and the view direction meet.
+const camUp = (fwd, hd) => cross([Math.cos(hd), -Math.sin(hd), 0], fwd);
+
 const DEG = Math.PI / 180;
 const lerp = (a, b, t) => a + (b - a) * t;
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -777,7 +781,9 @@ export class SkyView {
     if (this.view.mode === "ground" || this.modeAnim) {
       const hd = (this.view.heading + tilt.yaw) * DEG, pt = clamp(this.view.look + tilt.pitch, -8, 88) * DEG;
       const fwd = [Math.sin(hd) * Math.cos(pt), Math.cos(hd) * Math.cos(pt), Math.sin(pt)];
-      const hint = Math.abs(fwd[2]) > 0.995 ? [Math.sin(hd), Math.cos(hd), 0] : [0, 0, 1];
+      // the camera's own up (not world up, which runs out near the zenith; a fixed stand-in for it there
+      // turned the picture over as soon as you looked past about 84 degrees)
+      const hint = camUp(fwd, hd);
       const pos = [0, 0, this.groundAt(0, 0) + 0.0018];
       const fov = this.view.fov * DEG;
       const g = { pos, fwd, right: norm(cross(fwd, hint)), up: [0, 0, 1], view: M4.lookDir(pos, fwd, hint), proj: M4.persp(fov, aspect, 0.001, 900, 0), fov };
@@ -790,7 +796,7 @@ export class SkyView {
         if (w > 0.3) pos2[2] = Math.max(pos2[2], this.groundAt(pos2[0], pos2[1]) + 0.0018 + 0.15 * (1 - w));
         const fwd2 = norm(c.fwd.map((x, i) => lerp(x, g.fwd[i], w)));
         const fov2 = lerp(c.fov, g.fov, w);
-        const hint2 = Math.abs(fwd2[2]) > 0.99 ? [Math.sin(hd), Math.cos(hd), 0] : [0, 0, 1];
+        const hint2 = camUp(fwd2, hd);
         c = { pos: pos2, fwd: fwd2, right: norm(cross(fwd2, hint2)), up: [0, 0, 1], view: M4.lookDir(pos2, fwd2, hint2), proj: M4.persp(fov2, aspect, 0.001, 900, lerp(side.s, 0, w)), fov: fov2 };
         cut[3] = w > 0.3 ? 0 : cut[3];
         stylize *= 1 - w;

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.1 — 2026-11-30
+
+### Fixes
+- **Looking straight up no longer flips the Sky view over.** From the ground, the camera's up direction
+  was world up until the view passed about 84 degrees, then switched to a stand-in that pointed the wrong
+  way for a camera looking up, so the picture rolled 180 degrees. The camera now uses its own up, which
+  turns smoothly through the zenith; the swoop between the side view and the ground had the same fault.
+
 ## 1.4.0 — 2026-11-29
 
 Steadier clouds in the Sky view, clouds that sit on the hills, real lightning bolts and real thunder.
