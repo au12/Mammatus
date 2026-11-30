@@ -694,14 +694,20 @@ def _fbm2(seed: int, scale: float, shift=(0.0, 0.0)) -> np.ndarray:
     return np.clip(acc * 0.5 + 0.5, 0.0, 1.0)
 
 
-def synth_box(scene: str, drift: float = 0.0, lat: float = 35.0) -> Box:
-    """A made-up but physically laid-out sky of each kind. ``drift`` (hours) moves the weather east."""
+def synth_box(scene: str, drift: float = 0.0, lat: float = 35.0, terrain: np.ndarray | None = None, elev: float = 250.0) -> Box:
+    """A made-up but physically laid-out sky of each kind. ``drift`` (hours) moves the weather east.
+
+    ``terrain`` (m above sea level, [N, N]) is the model's ground; ``elev`` the model's ground at the point.
+    Without it the ground is made up too."""
     warm = scene not in ("snow", "front")
-    box = empty_box(296.0 if scene in ("storm", "towers", "fair") else 271.0 if scene == "snow" else 284.0, 250.0)
+    box = empty_box(296.0 if scene in ("storm", "towers", "fair") else 271.0 if scene == "snow" else 284.0, elev)
     j, i = np.mgrid[0:N, 0:N].astype(np.float32)
     x, y = (i - (N - 1) / 2) * CELL_KM, (j - (N - 1) / 2) * CELL_KM
-    box.terrain = (140.0 * (_fbm2(7, 0.09) - 0.45) + 380.0 * np.clip(_fbm2(11, 0.045) - 0.55, 0, 1) * np.clip((y + 20) / 40, 0, 1)).astype(np.float32)
-    box.terrain -= box.terrain[N // 2, N // 2]
+    if terrain is not None:
+        box.terrain = (np.asarray(terrain, np.float32) - elev).astype(np.float32)
+    else:
+        box.terrain = (140.0 * (_fbm2(7, 0.09) - 0.45) + 380.0 * np.clip(_fbm2(11, 0.045) - 0.55, 0, 1) * np.clip((y + 20) / 40, 0, 1)).astype(np.float32)
+        box.terrain -= box.terrain[N // 2, N // 2]
     box.u = (6.0 + 26.0 * smoothstep(0.0, 11000.0, ZC)).astype(np.float32)
     box.v = (2.0 + 6.0 * np.sin(ZC / 4000.0)).astype(np.float32)
     sh = (drift * 6.0, drift * 1.5)

@@ -543,6 +543,27 @@ def patch() -> None:
             return override
         return SK.SCENES[int(abs(math.floor(lat / 1.5) * 7 + math.floor(lon / 1.5) * 3)) % len(SK.SCENES)]
 
+    # The model's ground, as a real model has it: the made-up landscape averaged over each 3 km cell (with the
+    # synthetic terrain on; the real tiles' places get the old made-up box ground). The cloud then meets the
+    # drawn ground the way real model cloud meets real terrain: close, but not exactly.
+    model_ground: dict = {}
+
+    def ground_for(lat, lon):
+        if os.environ.get("MAMMATUS_DEMO_TERRAIN") == "real":
+            return None, 250.0
+        key = (round(lat, 3), round(lon, 3))
+        if key not in model_ground:
+            from mammatus.data import terrain as TR
+            n, sub = SK.N, 3
+            off = ((np.arange(n * sub) + 0.5) / (n * sub) - 0.5) * SK.N * SK.CELL_KM
+            lats = lat + off / TR.KM_PER_DEG
+            lons = lon + off / (TR.KM_PER_DEG * max(0.05, math.cos(math.radians(lat))))
+            fine = TR.synth_elevation(lats, lons)
+            grid = fine.reshape(n, sub, n, sub).mean(axis=(1, 3))
+            mid = n // 2
+            model_ground[key] = (grid.astype(np.float32), float(grid[mid - 1:mid + 1, mid - 1:mid + 1].mean()))
+        return model_ground[key]
+
     async def sky_frame(self, model_id, run, fhr, lat, lon, detail=1):
         scene = scene_for(lat, lon)
         valid = F.parse_run(run) + timedelta(hours=fhr)
@@ -553,14 +574,16 @@ def patch() -> None:
                   "lat": round(lat, 3), "lon": round(lon, 3), "demo": scene}
         loop = asyncio.get_running_loop()
         await asyncio.sleep(0.15 if detail == 0 else 0.5)
-        return await loop.run_in_executor(None, lambda: SK.pack(SK.synth_box(scene, drift, lat), header))
+        ground, elev = ground_for(lat, lon)
+        return await loop.run_in_executor(None, lambda: SK.pack(SK.synth_box(scene, drift, lat, ground, elev), header))
 
     async def sky_estimated(self, om_model, when, lat, lon):
         scene = scene_for(lat, lon)
         header = {"model": om_model, "source": SK.ESTIMATED_MODELS.get(om_model, om_model), "attribution": "Open-Meteo (CC BY 4.0)",
                   "run": None, "fhr": None, "valid": time.strftime("%Y-%m-%dT%H:00:00Z", time.gmtime(when)),
                   "estimated": True, "detail": 1, "lat": round(lat, 3), "lon": round(lon, 3), "demo": scene}
-        return SK.pack(SK.synth_box(scene, hours_at(when), lat), header)
+        ground, elev = ground_for(lat, lon)
+        return SK.pack(SK.synth_box(scene, hours_at(when), lat, ground, elev), header)
 
     async def sky_observed(self, lat, lon):
         scene = scene_for(lat, lon)

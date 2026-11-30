@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.4.0 — 2026-11-29
+
+Steadier clouds in the Sky view, clouds that sit on the hills, real lightning bolts and real thunder.
+
+### Fixes
+- **No more grainy pulsing.** Every second or so the view's frame-rate governor nudged the cloud
+  resolution, and each nudge threw away the accumulated image and started it again from noisy single
+  samples; flashes did the same. The governor now waits for sustained slowness before changing anything
+  (and much longer before stepping back up), a resize carries the old image over instead of discarding
+  it, and lightning no longer resets anything. The per-pixel sampling pattern is better spread over time,
+  the history is resampled with a sharp Catmull-Rom filter instead of a soft bilinear one, and a light
+  edge-aware clean-up pass removes what speckle is left without blurring the cloud texture.
+- **Clouds meet the terrain.** Cloud heights were measured from the model's smoothed ground but drawn over
+  the real terrain, so they floated above valleys and were sliced off on ridges, and fog and low decks
+  faded out just above the model's ground and left a gap. Heights are now matched to the terrain, decks
+  that touch the ground carry on down into it (a level base where the deck meets the hills, fog down to
+  the valley floor), and cloud edges against hills no longer pick up colour from the slope behind them.
+- **The light inside the clouds no longer jumps.** The sunlight through the clouds is now prepared in a
+  second buffer and swapped in whole, and follows the clouds' drift while the next one is made.
+
+### Changes
+- **Lightning bolts.** About two flashes in three now show a channel, grown like a stepped leader with
+  branches that fork and fade, re-lit by each return stroke: cloud-to-ground strikes from the rain's edge,
+  powerful positive strikes far out under the anvil, bolts from the blue out of the storm's flank,
+  cloud-to-cloud channels, spider lightning crawling under the anvil and short bolts into clear air. The
+  rest still light the cloud from inside with no channel. Bolts are drawn as a bright core, a glow and a
+  wide bloom, hidden by the terrain and dimmed where heavy rain or cloud stands in front, and their light
+  falls on the clouds and the ground around them.
+- **Thunder.** Every flash now has its own thunder, made from its channel: each stretch of the bolt sends
+  out a shock that reaches you when its distance allows, so you hear the crack from the nearest part, a
+  clap where the channel runs square to you, and a rumble from the rest, coming from the bolt's
+  direction, with each return stroke adding its own clap. Far thunder loses its treble and comes back off
+  the landscape; beyond about 25 km there is none. Sound runs at 3x its real speed, as the sky does, so it
+  stays with the flash it belongs to.
+- **Better rain and wind.** The rain is a wash of drops with gusts that swell and fade, and the wind
+  rises and falls with its gusts.
+
 ## 1.3.4 — 2026-11-28
 
 A sharper lightning bolt.

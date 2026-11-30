@@ -125,10 +125,6 @@ export class SkyRenderer {
     this.quad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    this.corner = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.corner);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, -1, 0, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
-    this.boltBuf = gl.createBuffer();
     this.tex.sunLUT = this._tex2D(64, 1, gl.RGBA16F, gl.RGBA, gl.FLOAT, new Float32Array(64 * 4).fill(1));
     this.tex.ramp = this._tex2D(256, 2, gl.RGBA16F, gl.RGBA, gl.FLOAT, new Float32Array(256 * 2 * 4));
     this.tex.blue = this._tex2D(BLUE_SIZE, BLUE_SIZE, gl.R8, gl.RED, gl.UNSIGNED_BYTE, blueNoise(), gl.NEAREST, gl.REPEAT);
@@ -162,8 +158,15 @@ export class SkyRenderer {
     };
     this.w1 = vol(gl.RGBA8);
     this.w2 = vol(gl.RGBA8);
+    // The light is swept into one volume while the other is drawn from, and they swap when the sweep is done:
+    // a sweep takes a few frames, and read while half done it would light half the cloud for one moment and
+    // half for another. Between sweeps the clouds drift on, and the light is read where they were when it
+    // was swept (lightShift), so it moves with them instead of catching up with a jump every second or so.
     this.lv = vol(gl.RGBA16F);
+    this.lvNext = vol(gl.RGBA16F);
     this.lv2 = null;                              // made the first time the light comes from below the horizon
+    this.lv2Next = null;
+    this.lightDrift = null;                       // each band's drift when the light now drawn from was swept
     this._vol = vol;
     this.run = [0, 1, 2, 3].map(() => this._tex2D(n, n, gl.RGBA16F, gl.RGBA, gl.FLOAT, null));      // [3] ends up holding the whole column
     // coarse maps of where there is any weather (cells of 4 voxels a side, and of 16): rays stride across the rest
@@ -430,17 +433,34 @@ export class SkyRenderer {
     const gl = this.gl;
     const cw = Math.max(8, Math.ceil(this.W * this.scale / 2)), ch = Math.max(8, Math.ceil(this.H * this.scale / 2));
     if (this.cur && this.cur.w === cw && this.cur.h === ch) return;
-    [this.cur, this.histA, this.histB].forEach((t) => this._free(t));
+    // (the picture built up so far is carried over to the new size, not thrown away: a change of size used to
+    // start it again from one ray in four, a burst of grain every time the view adapted its resolution)
+    const old = this.out && this.out.w && !this.reset ? this.out : null;
+    const keep = [this.cur, this.histA, this.histB].filter((t) => t && t !== old);
+    keep.forEach((t) => this._free(t));
     this.cur = this._target(cw, ch, [gl.RGBA16F, gl.RGBA16F]);
     this.histA = this._target(cw * 2, ch * 2, [gl.RGBA16F, gl.RGBA16F]);
     this.histB = this._target(cw * 2, ch * 2, [gl.RGBA16F, gl.RGBA16F]);
-    for (const t of [this.histA, this.histB]) {
+    this._free(this.shown);
+    this.shown = this._target(cw * 2, ch * 2, [gl.RGBA16F, gl.RGBA16F]);       // what is shown of it (TIDY_FS)
+    for (const t of [this.histA, this.histB, this.shown]) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
       gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 1]);
       gl.clearBufferfv(gl.COLOR, 1, [880, 0, 0, 1]);
     }
+    if (old) {
+      const p = this._use(this._prog("copy", this.shaders.QUAD_VS, this.shaders.COPY_FS));
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.histA.fb);
+      gl.viewport(0, 0, this.histA.w, this.histA.h);
+      gl.disable(gl.BLEND);
+      this._bind(p, "u_a", old.tex[0]);
+      this._bind(p, "u_b", old.tex[1]);
+      gl.uniform2f(p.uniforms.u_res, this.histA.w, this.histA.h);
+      this._draw(p);
+      this._free(old);
+      this.hist = 0;               // (the next frame reads histA)
+    } else this.reset = true;
     this.out = this.histA;
-    this.reset = true;
   }
 
   setScale(s) {
@@ -490,6 +510,8 @@ export class SkyRenderer {
     const gl = this.gl, u = p.uniforms, e = s.env;
     if (u.u_camPos) gl.uniform3fv(u.u_camPos, s.cam.pos);
     if (u.u_invVP) gl.uniformMatrix4fv(u.u_invVP, false, s.cam.invVP);
+    if (u.u_zOff) gl.uniform1f(u.u_zOff, s.zOff || 0);
+    if (u.u_cycle) gl.uniform1f(u.u_cycle, Math.floor(this.frameNo / 4) % 4096);
     if (u.u_light) gl.uniform3fv(u.u_light, e.light);
     if (u.u_lightI) gl.uniform1f(u.u_lightI, e.lightI);
     if (u.u_elev) gl.uniform1f(u.u_elev, e.elev);
@@ -531,6 +553,33 @@ export class SkyRenderer {
     this._bind(p, "u_lv2", this.lv2 || this.lv, gl.TEXTURE_3D);
     this._bind(p, "u_ctot", this.run[3]);
     if (p.uniforms.u_sunAbove) gl.uniform1f(p.uniforms.u_sunAbove, this.lv2 ? s.env.sunAbove : 1);
+  }
+
+  // how far each band's clouds have drifted since the light was swept through them (km)
+  _lightShift(s) {
+    const out = new Float32Array(12), w = s.weather, L = this.lightDrift;
+    if (!L || L.sig !== bandSig(w.bands)) return out;
+    for (let i = 0; i < Math.min(6, w.bands.length); i++) {
+      const d = w.drift?.[i], o = L.d[i];
+      if (!d || !o) continue;
+      let dx = d.x - o.x, dy = d.y - o.y;
+      // (the drift starts over now and then, a whole number of the noise's tiles on)
+      if (Math.abs(dx) > 50 || Math.abs(dy) > 50) { dx = 0; dy = 0; }
+      out[i * 2] = dx; out[i * 2 + 1] = dy;
+    }
+    return out;
+  }
+
+  // the lightning lights (the three brightest): positions (km, the scene's heights), intensities, and how far
+  // each reaches straight down (a channel below the cloud is a line of light, a flash in the cloud a point)
+  _flashUniforms(p, s) {
+    const gl = this.gl, u = p.uniforms;
+    if (!u.u_flash) return;
+    const fc = new Float32Array(12), fl = new Float32Array(3);
+    (s.flashes || []).slice(0, 3).forEach((f, i) => { fc.set([f.x, f.y, f.z, f.i], i * 4); fl[i] = f.len || 0; });
+    if (u.u_flash) gl.uniform4fv(u.u_flash, fc);
+    if (u.u_flashLen) gl.uniform1fv(u.u_flashLen, fl);
+    if (u.u_flashCol) gl.uniform3fv(u.u_flashCol, s.env.flashCol);
   }
 
   // the height bands that hold cloud, and each one's drift
@@ -756,9 +805,21 @@ export class SkyRenderer {
   // in place as it goes: the light changes slowly, and no frame pays for the whole thing.
   _sweepStart(s) {
     const passes = [false];
-    if (s.env.sunAbove < 0.996) { this.lv2 ||= this._vol(this.gl.RGBA16F); passes.push(true); }
+    if (s.env.sunAbove < 0.996) {
+      this.lv2 ||= this._vol(this.gl.RGBA16F);
+      this.lv2Next ||= this._vol(this.gl.RGBA16F);
+      passes.push(true);
+    }
     this.stats.sweeps++;
-    return { s, passes, pi: 0, i: 0 };
+    const w = s.weather;
+    return { s, passes, pi: 0, i: 0, drift: { sig: bandSig(w.bands), d: (w.drift || []).map((d) => ({ x: d.x, y: d.y })) } };
+  }
+
+  // the sweep is done: what it made is what is drawn from now
+  _sweepEnd(sw) {
+    [this.lv, this.lvNext] = [this.lvNext, this.lv];
+    if (sw.passes.length > 1) [this.lv2, this.lv2Next] = [this.lv2Next, this.lv2];
+    this.lightDrift = sw.drift;
   }
 
   // returns true when the sweep is finished
@@ -787,7 +848,7 @@ export class SkyRenderer {
     gl.uniform1f(u.u_up, up ? 1 : 0);
     gl.uniform1i(u.u_sub, sub);
     this._quad(p);
-    const vol = up ? this.lv2 : this.lv;
+    const vol = up ? this.lv2Next : this.lvNext;
     // (the sweep down ends in run[3], which then holds the whole column until the next sweep ends there too)
     const idx = (i) => (i === NZ - 1 && !up ? 3 : (i % 2 === 0 ? 0 : (up ? 2 : 1)));
     const mam = (w.mammatus || 0) > 0.01;
@@ -858,7 +919,7 @@ export class SkyRenderer {
         this.sweep = this._sweepStart(s);
       }
       let lightDone = false;
-      if (this.sweep && this._sweepStep(this.sweep, this.lowPower ? 10 : 20)) { this.sweep = null; lightDone = true; }
+      if (this.sweep && this._sweepStep(this.sweep, this.lowPower ? 10 : 20)) { this._sweepEnd(this.sweep); this.sweep = null; lightDone = true; }
       this._mark("light");
       if (lightDone || this.shadowAt === 0 || (!still && now - this.shadowAt > (this.lowPower ? 1000 : 500)) || s.ground?.relief !== this.shadowRelief) {
         this.shadowAt = now || 1;
@@ -906,6 +967,7 @@ export class SkyRenderer {
       gl.uniform1f(u.u_starVis, this.ready ? e.starVis : 0);
       gl.uniform1f(u.u_milkyK, 0.22 / e.exposure);
       gl.uniform3fv(u.u_nightAir, e.nightAir);
+      this._flashUniforms(p, s);
       this._draw(p);
     }
     if (this.stars && e.starVis > 0.01) {
@@ -942,10 +1004,8 @@ export class SkyRenderer {
     this._mark("bg");
     // 4. clouds: one pixel of each 2x2 block of the cloud image
     const src = this.hist ? this.histB : this.histA, dst = this.hist ? this.histA : this.histB;
-    const fc = new Float32Array(8);
-    (s.flashes || []).slice(0, 2).forEach((f, i) => { fc.set([f.x, f.y, f.z, f.i], i * 4); });
+    const jit = CYCLE[this.frameNo % 4];
     if (this.ready) {
-      const jit = CYCLE[this.frameNo % 4];
       {
         const p = this._use(this._prog("cloud", this.shaders.QUAD_VS, this.shaders.CLOUD_FS));
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.cur.fb);
@@ -954,6 +1014,8 @@ export class SkyRenderer {
         this._cloudUniforms(p, s);
         this._lightUniforms(p, s);
         this._bandUniforms(p, s);
+        this._demUniforms(p, s);
+        this._flashUniforms(p, s);
         const u = p.uniforms;
         gl.uniform2f(u.u_res, dst.w, dst.h);
         gl.uniform2f(u.u_jitter, jit[0], jit[1]);
@@ -965,9 +1027,10 @@ export class SkyRenderer {
         gl.uniform1i(u.u_lightSteps, this.lowPower ? 3 : 4);
         gl.uniform1f(u.u_fill, e.fill ?? 1);
         gl.uniform1f(u.u_far, s.cam.far);
+        // (cloud lying on the ground reaches down as far as the lowest ground, in the weather's heights)
+        if (u.u_zLow) gl.uniform1f(u.u_zLow, Math.min(0, (this.dem.min ?? 0) * (s.ground?.relief ?? 1) - (s.zOff || 0) - 0.05));
+        if (u.u_lShift) gl.uniform2fv(u.u_lShift, this._lightShift(s));
         gl.uniform3fv(u.u_cityCol, e.cityCol);
-        gl.uniform4fv(u.u_flash, fc);
-        gl.uniform3fv(u.u_flashCol, e.flashCol);
         gl.uniform1f(u.u_groundAlb, e.groundAlb);
         this._draw(p);
       }
@@ -984,15 +1047,18 @@ export class SkyRenderer {
         this._bind(p, "u_curEx", this.cur.tex[1]);
         this._bind(p, "u_hist", src.tex[0]);
         this._bind(p, "u_histEx", src.tex[1]);
+        this._bind(p, "u_sceneDepth", this.bg.tex[1]);
         gl.uniformMatrix4fv(u.u_invVP, false, s.cam.invVP);
         gl.uniformMatrix4fv(u.u_prevVP, false, this.prevVP || s.cam.vp);
         gl.uniform3fv(u.u_camPos, s.cam.pos);
+        gl.uniform1f(u.u_zOff, s.zOff || 0);
         gl.uniform2f(u.u_res, dst.w, dst.h);
         gl.uniform2f(u.u_jitter, jit[0], jit[1]);
-        // moving: follow the new picture closely; still: let it settle, each new sample refining the last
-        // moving: the last few samples, each smoothed; still: the mean of many, refining as it goes
-        gl.uniform1f(u.u_alpha, s.moving ? 0.3 : (s.dataChanged ? 0.2 : 0.1));
-        gl.uniform1f(u.u_keep, s.moving ? 0.85 : (s.dataChanged ? 0.92 : 0.97));
+        // moving: the last few samples, each smoothed; still: the mean of many, refining as it goes (about
+        // sixteen of a pixel's own: two seconds at 30 frames a second, enough to take the grain out of a
+        // cloud's edge and soon enough to follow its billowing)
+        gl.uniform1f(u.u_alpha, s.moving ? 0.3 : (s.dataChanged ? 0.2 : 0.06));
+        gl.uniform1f(u.u_keep, s.moving ? 0.85 : (s.dataChanged ? 0.92 : 0.99));
         gl.uniform1f(u.u_clamp, s.moving || s.dataChanged ? 1 : 0.1);
         gl.uniform1f(u.u_soft, s.moving ? 0.5 : (s.dataChanged ? 0.3 : 0));
         gl.uniform1f(u.u_unit, 3.3 / Math.max(e.exposure, 1e-3));
@@ -1006,8 +1072,20 @@ export class SkyRenderer {
       this.reset = false;
       this.prevVP = s.cam.vp;
       this.out = dst;
+      // 5b. the grain that is left, smoothed out of the copy that is shown
+      {
+        const p = this._use(this._prog("tidy", this.shaders.QUAD_VS, this.shaders.TIDY_FS));
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.shown.fb);
+        gl.viewport(0, 0, this.shown.w, this.shown.h);
+        this._bind(p, "u_cloud", dst.tex[0]);
+        this._bind(p, "u_cloudEx", dst.tex[1]);
+        this._bind(p, "u_sceneDepth", this.bg.tex[1]);
+        gl.uniform2f(p.uniforms.u_res, this.shown.w, this.shown.h);
+        gl.uniform1f(p.uniforms.u_exposure, e.exposure);
+        this._draw(p);
+      }
     }
-    const out = this.out;
+    const out = this.ready ? this.shown : this.out;
     this._mark("resolve");
 
     // 6. composite to the screen
@@ -1023,6 +1101,11 @@ export class SkyRenderer {
       this._bind(p, "u_bgDepth", this.bg.tex[1]);
       this._bind(p, "u_cloud", out.tex[0]);
       this._bind(p, "u_cloudEx", out.tex[1]);
+      // (this frame's lightning in the cloud comes straight from this frame's quarter of the cloud image)
+      this._bind(p, "u_curEx", this.cur.tex[1]);
+      if (u.u_curRes) gl.uniform2f(u.u_curRes, this.cur.w, this.cur.h);
+      if (u.u_jitter) gl.uniform2f(u.u_jitter, jit[0], jit[1]);
+      if (u.u_flashOn) gl.uniform1f(u.u_flashOn, this.ready && (s.flashes || []).some((f) => f.i > 0.001) ? 1 : 0);
       this._bind(p, "u_shadow", this.shadow.tex[0]);
       this._lightUniforms(p, s);
       gl.uniform1f(u.u_shadowSpan, this.shadowSpan);
@@ -1031,8 +1114,7 @@ export class SkyRenderer {
       gl.uniform3fv(u.u_moonDir, e.moonDir);
       gl.uniform3fv(u.u_moonCol, e.moonCol);
       gl.uniform1f(u.u_exposure, e.exposure);
-      gl.uniform4fv(u.u_flash, fc);
-      gl.uniform3fv(u.u_flashCol, e.flashCol);
+      this._flashUniforms(p, s);
       gl.uniform1f(u.u_rays, e.rays * (1 - 0.65 * Math.min(1, s.cam.stylize || 0)));      // (fainter in the side view's diagram)
       gl.uniform1f(u.u_far, s.cam.far);
       // where the sun is on the screen, for its glare
@@ -1050,50 +1132,71 @@ export class SkyRenderer {
     this.stats.ms = this.stats.ms * 0.9 + (performance.now() - t0) * 0.1;
   }
 
+  // The channels of the flashes now lit: each drawn three times over, a wide bloom, a tight glow and the
+  // white-hot core, hidden where the ground stands in front and dimmed by whatever cloud lies before them.
   _drawBolts(s) {
     const gl = this.gl;
     const p = this._use(this._prog("bolt", this.shaders.BOLT_VS, this.shaders.BOLT_FS));
-    const u = p.uniforms;
+    const u = p.uniforms, A = p.attribs, e = s.env;
     gl.uniformMatrix4fv(u.u_vp, false, s.cam.vp);
     gl.uniform2f(u.u_res, this.W, this.H);
+    gl.uniform3fv(u.u_camPos, s.cam.pos);
+    gl.uniform1f(u.u_hazeK, s.cam.hazeK ?? 1);
+    gl.uniform1f(u.u_stylize, Math.min(1, Math.max(0, s.cam.stylize || 0)));
+    this._bind(p, "u_depth", this.bg.tex[1]);
+    const shown = this.ready ? this.shown : this.out;
+    this._bind(p, "u_cloud", shown.tex[0]);
+    this._bind(p, "u_cloudEx", shown.tex[1]);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE);
-    const A = p.attribs;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.corner);
-    gl.enableVertexAttribArray(A.a_corner);
-    gl.vertexAttribPointer(A.a_corner, 2, gl.FLOAT, false, 0, 0);
-    gl.vertexAttribDivisor(A.a_corner, 0);
+    const stride = 14 * 4;
+    const attr = [["a_prev", 3, 0], ["a_cur", 3, 12], ["a_next", 3, 24], ["a_attr", 4, 36], ["a_tip", 1, 52]];
+    // (a bolt by night lights the air around it far more than one by day)
+    const night = Math.min(1, Math.max(0, e.night ?? 0));
+    const px = this.dpr;
     for (const b of s.bolts) {
-      if (b.i < 0.01) continue;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.boltBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, b.segs, gl.STREAM_DRAW);
-      const stride = 7 * 4;
-      gl.enableVertexAttribArray(A.a_a);
-      gl.vertexAttribPointer(A.a_a, 3, gl.FLOAT, false, stride, 0);
-      gl.vertexAttribDivisor(A.a_a, 1);
-      gl.enableVertexAttribArray(A.a_b);
-      gl.vertexAttribPointer(A.a_b, 3, gl.FLOAT, false, stride, 12);
-      gl.vertexAttribDivisor(A.a_b, 1);
-      gl.enableVertexAttribArray(A.a_w);
-      gl.vertexAttribPointer(A.a_w, 1, gl.FLOAT, false, stride, 24);
-      gl.vertexAttribDivisor(A.a_w, 1);
-      // a wide violet glow, a tighter one, then the hot thin core
-      gl.uniform3fv(u.u_col, [0.52, 0.42, 1.0]);
-      gl.uniform1f(u.u_width, 11 * this.dpr);
-      gl.uniform1f(u.u_i, b.i * 0.035);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, b.n);
-      gl.uniform3fv(u.u_col, [0.66, 0.62, 1.0]);
-      gl.uniform1f(u.u_width, 4 * this.dpr);
-      gl.uniform1f(u.u_i, b.i * 0.13);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, b.n);
-      gl.uniform3fv(u.u_col, [0.9, 0.88, 1.0]);
-      gl.uniform1f(u.u_width, 1.1 * this.dpr);
-      gl.uniform1f(u.u_i, b.i * 1.2);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, b.n);
+      // the channel's vertices go up once per flash and are kept with it
+      this.boltGPU ||= new Map();
+      let g = this.boltGPU.get(b.f.id);
+      if (!g) {
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, b.strip.verts, gl.STATIC_DRAW);
+        g = { buf, n: b.strip.n };
+        this.boltGPU.set(b.f.id, g);
+      }
+      g.seen = this.frameNo;
+      gl.bindBuffer(gl.ARRAY_BUFFER, g.buf);
+      for (const [name, size, off] of attr) {
+        if (A[name] == null) continue;
+        gl.enableVertexAttribArray(A[name]);
+        gl.vertexAttribPointer(A[name], size, gl.FLOAT, false, stride, off);
+      }
+      gl.uniform4fv(u.u_bright, b.bright);
+      gl.uniform2fv(u.u_reveal, b.reveal);
+      gl.uniform2fv(u.u_push, b.push || [0, 0]);
+      const big = Math.min(1.6, 0.75 + 0.35 * (b.energy || 1));
+      // bloom, glow, core
+      gl.uniform1f(u.u_pass, 0);
+      gl.uniform3f(u.u_col, 0.55, 0.44, 1.0);
+      gl.uniform1f(u.u_width, (9 + 9 * night) * big * px);
+      gl.uniform1f(u.u_i, 0.05 + 0.04 * night);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, g.n);
+      gl.uniform1f(u.u_pass, 1);
+      gl.uniform3f(u.u_col, 0.74, 0.68, 1.0);
+      gl.uniform1f(u.u_width, (3.2 + 1.3 * night) * big * px);
+      gl.uniform1f(u.u_i, 0.5);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, g.n);
+      gl.uniform1f(u.u_pass, 2);
+      gl.uniform3f(u.u_col, 0.98, 0.97, 1.0);
+      gl.uniform1f(u.u_width, 1.2 * big * px);
+      gl.uniform1f(u.u_i, 2.6);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, g.n);
     }
-    for (const a of [A.a_a, A.a_b, A.a_w]) { gl.vertexAttribDivisor(a, 0); gl.disableVertexAttribArray(a); }
-    gl.disableVertexAttribArray(A.a_corner);
+    for (const [name] of attr) if (A[name] != null) gl.disableVertexAttribArray(A[name]);
     gl.disable(gl.BLEND);
+    // (buffers of flashes that are over)
+    for (const [id, x] of this.boltGPU) if (this.frameNo - x.seen > 90) { gl.deleteBuffer(x.buf); this.boltGPU.delete(id); }
   }
 
   // a still: a few rounds of the 2x2 cycle with nothing moving, so the picture is as clean as the live view
@@ -1115,3 +1218,4 @@ export class SkyRenderer {
 const SKY_ELS = [-18, -14, -11, -9, -7.5, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3.5, 5, 7, 10, 14, 20, 28, 38, 50, 65, 90];
 const ZERO = { x: 0, y: 0, run: 0, dx: 1, dy: 0, vx: 0, vy: 0 };
 const ZERO2 = [0, 0];
+const bandSig = (b) => (b || []).map((x) => `${x[0].toFixed(2)},${x[1].toFixed(2)}`).join("|");

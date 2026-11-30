@@ -77,6 +77,13 @@ export class SkyView {
     this.rise = 0; this.evo = 0; this.fall = 0;
     this.flows = new Map();     // "A|B|bands" -> how far each band's clouds move between the two frames
     this.waiters = [];
+    this.storm.edge = (x, y, dx, dy) => this.rainEdge(x, y, dx, dy);
+    // thunder: each flash's own, heard at the point
+    this.storm.onFlash = (f) => {
+      if (!this.sound.on || !this.isOpen) return;
+      const hd = this.lastCam ? Math.atan2(this.lastCam.fwd[0], this.lastCam.fwd[1]) : 0;
+      this.sound.thunder(f, [0, 0, this.groundAt(0, 0) + 0.002], { heading: hd, delay: f.strike || 0 });
+    };
   }
 
   // Fetch the sky for a point before it is opened (the pointer is on the Sky button): by the time the camera
@@ -455,7 +462,9 @@ export class SkyView {
     // the clouds condense in as the camera arrives (or at once, at a new place)
     if (first && !this.appear.t0) this.appear.t0 = performance.now() + (this.intro && this.intro.dir > 0 ? Math.max(0, this.intro.dur * 0.5 - (performance.now() - this.intro.t0)) : 0);
     const anvilTop = Math.max(0, ...hd.layers.filter((l) => l.genus === "Cb").map((l) => l.top / 1000));
-    this.storm.setCells(hd.cells, anvilTop || 12);
+    // (the anvil streams with the wind near its height)
+    const ka = Math.min(NZ - 1, Math.round((anvilTop || 11) / 0.25) - 4);
+    this.storm.setCells(hd.cells, anvilTop || 12, [hd.profile.u[ka] || 10, hd.profile.v[ka] || 0], this.zOff(), f.anvilBase || 0);
     this.renderLayers();
     this.renderTitle();
     this.renderStatus();
@@ -607,7 +616,8 @@ export class SkyView {
       light: useSun ? sunDir : moonDir, lightI, sunDir, sunCol, moonDir,
       moonCol: [0.96, 0.94, 0.9].map((x) => x * 1.25 / exposure), moonIllum: moon.illum, moonK, night, nightAir,
       cityCol: [1.0, 0.56, 0.24].map((x) => x * glow * 0.2 * night / exposure),
-      flashCol: [0.8, 0.84, 1.0].map((x) => x * 60 / exposure),
+      // (lightning is the same flash by day and by night, but an eye adapted to the dark sees it far brighter)
+      flashCol: [0.8, 0.84, 1.0].map((x) => x * 22 * Math.pow(exposure / EXPOSURE, 0.22) / exposure),
       exposure, starGain: 4.2 / exposure, lut, elev, lat, lon, snow, cityGlow: glow, groundAlb: 0.16 + 0.5 * snow,
       starVis: Math.pow(night, 2) * (1 - 0.5 * moonUp), rays: day * 0.9, eq, eqInv, sun, moon, hazeLow: this._haze,
       mie, fill: this.openSky(), stDome: this._stDome, stRim: this._stRim,
@@ -653,6 +663,31 @@ export class SkyView {
 
   // a height the camera must stay above
   terrainAt(x, y) { return this.groundAt(x, y); }
+
+  // How far from (x, y) along (dx, dy) the heavy rain under a storm reaches (km), from the model's own rain
+  // in the lowest few kilometres: the strikes that are seen come down near that edge, not in the downpour.
+  rainEdge(x, y, dx, dy) {
+    const f = this.cur;
+    if (!f) return 4;
+    for (let d = 0; d < 40; d += 0.75) {
+      const i = Math.floor((x + dx * d + 60) / 3), j = Math.floor((y + dy * d + 60) / 3);
+      if (i < 0 || j < 0 || i >= N || j >= N) return d;
+      let wet = 0;
+      for (let k = 1; k < 10; k++) { const o = ((k * N + j) * N + i) * 4; wet = Math.max(wet, f.vol[o + 2], f.vol[o + 3]); }
+      if (wet < 180) return d;            // (under about 0.15 g/m3: 3 mm/h)
+    }
+    return 40;
+  }
+
+  // How much higher the weather stands in the scene than its own heights say (km). The model's heights are
+  // above its ground at the point, a mean over its 3 km cells; the scene's are above the surveyed ground there.
+  // In a valley the model's ground is higher than the real one, on a summit lower: without this, cloud the
+  // model lays on the ground hovers over the valley floor, or sinks into the summit.
+  zOff() {
+    const me = this.cur?.head.elev;
+    if (me == null || !this.dem?.real || this.dem.key !== `real@${this.p?.lat},${this.p?.lon}`) return 0;
+    return clamp((me - this.dem.elev) / 1000, -1.5, 1.5) * (this.relief ?? 1);
+  }
 
   // Side view framing. At true scale the ground sits just above the timeline and 52,000 ft just under the
   // header: the whole screen spans a little more than that, centred so those two land where they should.
@@ -832,6 +867,13 @@ export class SkyView {
     }
     const interacting = now - this.lastInteract < 180 || this.fling;
     if (this.fling) this.stepFling(dt);
+    this.storm.zOff = this.zOff();
+    if (this.lastCam) {
+      // (where the flashes are watched from: the point, or in the side view the camera's side of the storm)
+      const c = this.lastCam, side = this.view.mode === "side" && !this.modeAnim;
+      this.storm.across = [c.right[0], c.right[1]];
+      this.storm.eye = side ? [-c.fwd[0] * 1e3, -c.fwd[1] * 1e3] : [0, 0];
+    }
     this.storm.update(now, dt, (x, y) => this.groundAt(x, y));
     this.pullRealLightning();
     const fl = this.storm.frame(now);
@@ -847,7 +889,9 @@ export class SkyView {
         // with nothing loaded yet the empty sky still draws, so the swoop happens
         this.draw(now, {
           moving: interacting || !!this.intro || !!this.modeAnim || rising,
-          dataChanged: !!this.display.morph || changed || !!this.vanish || (this.appear.t0 && this.appear.v < 1) || !!this.tAnim || fl.lights.length > 0,
+          // (lightning isn't a change to the picture being built up: its light is added on top, frame by frame,
+          // so a flash no longer jolts the build-up into following every frame, with the grain that brought)
+          dataChanged: !!this.display.morph || changed || !!this.vanish || (this.appear.t0 && this.appear.v < 1) || !!this.tAnim,
           flashes: fl.lights, bolts: fl.bolts,
         });
         this.fails = 0;
@@ -891,21 +935,20 @@ export class SkyView {
     this._driftAt = now;
     const drift = this.stepDrift(dt, bands, fa, two ? fb : null, D.mix);
     const appear = V ? 1 - hermite(clamp((now - V.t0) / V.dur, 0, 1)) : this.appear.v;
-    // side view: a storm cell standing in the cut-away part still flashes, on the face of the cut
+    // side view: a storm cell standing in the cut-away part still flashes, on the face of the cut (each flash
+    // as a whole, its channel and its light together)
     if (cam.cut[3] > 0.5 && (flashes?.length || bolts?.length)) {
       const [nx, ny, cz] = cam.cut;
-      const push = (x, y) => Math.max(0, cz + 2.5 - (x * nx + y * ny));
-      flashes = (flashes || []).map((f) => { const d = push(f.x, f.y); return d ? { ...f, x: f.x + nx * d, y: f.y + ny * d } : f; });
+      const shiftOf = (r) => Math.max(0, cz + 0.4 - (r[0] * nx + r[1] * ny));
+      flashes = (flashes || []).map((f) => { const d = shiftOf(f.ref || [f.x, f.y]); return d ? { ...f, x: f.x + nx * d, y: f.y + ny * d } : f; });
       bolts = (bolts || []).map((b) => {
-        const d = push(b.segs[0], b.segs[1]);
-        if (!d) return b;
-        const segs = b.segs.slice();
-        for (let i = 0; i < segs.length; i += 7) { segs[i] += nx * d; segs[i + 1] += ny * d; segs[i + 3] += nx * d; segs[i + 4] += ny * d; }
-        return { ...b, segs };
+        const d = shiftOf(b.f.ground || b.f.top);
+        return d ? { ...b, push: [nx * d, ny * d] } : b;
       });
     }
+    this.lastCam = cam;
     const s = {
-      cam, env: e, moving, dataChanged,
+      cam, env: e, moving, dataChanged, zOff: this.zOff(),
       weather: {
         a: D.A, b: D.B || D.A, mix: two ? D.mix : 0, adv, occ, appear, mammatus: mam, bands, drift,
         rise: this.rise, evo: this.evo, fall: this.fall, ext: this.tune?.ext ?? 1, morphing: !!D.morph,
@@ -927,16 +970,30 @@ export class SkyView {
     }
   }
 
-  // keep the frame time in budget by trading cloud resolution
+  // Keep the frame time in budget by trading cloud resolution: rarely, and on firm evidence. (It used to step
+  // every second and a half on the time the CPU spent issuing a frame, which says nothing of what the GPU then
+  // has to do, so an idle view climbed and fell back over and over; each step started the picture again from
+  // one ray in four: a burst of grain every couple of seconds. A change now also carries the picture over.)
   adapt(now, continuous) {
     this._adaptT ||= now;
     if (now - this._adaptT < 1500) return;
     this._adaptT = now;
     const ms = this.r.stats.ms;
     const budget = this.r.lowPower ? 22 : 14;
-    // too slow: frames arriving late while animating, or the drawing itself over budget
-    if ((continuous && this.pace > 27) || ms > budget * 1.25) { this.r.setScale(this.r.scale - 0.07); this.pace = 16.7; }
-    else if (ms < budget * 0.5 && !(continuous && this.pace > 19)) this.r.setScale(this.r.scale + 0.04);
+    // too slow: frames arriving late while animating, or the drawing itself over budget; room to spare: frames
+    // coming at the display's own rate while animating, and the drawing well inside its budget
+    const slow = (continuous && this.pace > 27) || ms > budget * 1.25;
+    const fast = continuous && this.pace < 18.5 && ms < budget * 0.5;
+    this._slow = slow ? (this._slow || 0) + 1 : 0;
+    this._fast = fast ? (this._fast || 0) + 1 : 0;
+    const since = now - (this._scaledAt || 0);
+    if (this._slow >= 2 && since > 3000) {
+      this.r.setScale(this.r.scale - 0.07);
+      this._scaledAt = now; this._slow = 0; this.pace = 16.7;
+    } else if (this._fast >= 3 && since > 9000) {
+      this.r.setScale(this.r.scale + 0.04);
+      this._scaledAt = now; this._fast = 0;
+    }
   }
 
   // ---------------------------------------------------------------- interaction
@@ -1201,8 +1258,9 @@ export class SkyView {
     this.colEl.style.height = `${Math.max(0, c0.y - c1.y).toFixed(1)}px`;
     // layer tags beside their heights; they nudge apart instead of overlapping
     const placed = [];
+    const zo = this.zOff();
     for (const { el, L } of this.layerTags || []) {
-      const pb = proj(L.base / 1000), pt = proj(L.top / 1000);
+      const pb = proj(L.base / 1000 + zo), pt = proj(L.top / 1000 + zo);
       let y = (pb.y + pt.y) / 2;
       for (const q of placed) if (Math.abs(q - y) < 40) y = q - 40;
       placed.push(y);
@@ -1324,7 +1382,7 @@ export class SkyView {
     const hd = this.cur.head;
     const wc = hd.precip?.wc || 0;
     const rate = Math.pow(wc / 0.072, 1 / 0.88);
-    this.sound.set({ rain: hd.precip?.kind === "none" ? 0 : rate, wind: Math.hypot(hd.profile.u[1], hd.profile.v[1]) * 0.7, snow: hd.precip?.kind === "snow" });
+    this.sound.set({ rain: hd.precip?.kind === "none" ? 0 : rate, wind: Math.hypot(hd.profile.u[1], hd.profile.v[1]) * 0.7, snow: hd.precip?.kind === "snow", storm: (hd.cells || []).length > 0 });
   }
 
   // real strikes from the GOES lightning mapper inside the box, when looking at "now"

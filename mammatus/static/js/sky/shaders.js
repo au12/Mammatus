@@ -95,6 +95,10 @@ uniform float u_hazeK;       // how hazy the air is (the side view keeps distant
 uniform float u_hazeLow;     // ... and its lowest kilometre or two in particular: damp air is hazy, dry air clear
 uniform vec4 u_cut;          // side view: xy horizontal forward, z cut distance (in front of the point), w on
 uniform vec2 u_slab;         // side view: clouds end this far behind the point (x), fading over y
+// The weather's heights are above the model's ground at the point, the scene's above the real ground there
+// (the model knows the ground only in 3 km cells): the weather stands this much higher in the scene.
+uniform float u_zOff;
+vec3 toBox(vec3 p) { return vec3(p.xy, p.z - u_zOff); }
 float planeDist(vec2 xy) { return dot(xy, u_cut.xy); }
 vec3 boxUVW(vec3 p) { return vec3(p.xy / BOX + 0.5, p.z / ZTOP); }
 
@@ -132,9 +136,18 @@ float hazeDepth(vec3 ro, vec3 rd, float t) {
 const BLUE = /* glsl */ `
 uniform sampler2D u_blue;
 uniform float u_frame;
+uniform float u_cycle;       // how many times the cloud image's 2x2 cycle has come round
 float blue(vec2 frag, float k) {
   float b = texelFetch(u_blue, ivec2(mod(frag + k * vec2(17.0, 43.0), 64.0)), 0).r;
   return fract(b + (u_frame + k * 7.0) * 0.61803399);
+}
+// For the cloud image's own samples: blue noise over its full-size pixels, carried along the golden-ratio
+// sequence by each pixel's own sample count (a pixel gets a sample once a cycle). However many samples a pixel
+// keeps, they are as evenly spread over its steps as samples can be. (Stepped once a frame instead, each pixel
+// saw every fourth term: offsets 0.47 apart that clump in two, and a mean that wandered for seconds at a time.)
+float blueSeq(vec2 px, float k) {
+  float b = texelFetch(u_blue, ivec2(mod(floor(px) + k * vec2(17.0, 43.0), 64.0)), 0).r;
+  return fract(b + (u_cycle + k * 7.0) * 0.61803399);
 }
 `;
 
@@ -388,6 +401,10 @@ float cloudDensity(vec3 p, float cov, vec4 w1, vec4 w2, float fine, out float h)
   gGap = 0.0;
   if (cov < 0.01) return 0.0;
   float iceF = w2.g, cum = w2.b;
+  // A layer that rests on the ground (data.js gives it base 0): it runs down to whatever ground it meets, at
+  // full strength, instead of fading out above the model's 3 km idea of the ground and leaving a gap of clear
+  // air over every slope and valley it should be lying on.
+  float grounded = 1.0 - smoothstep(0.4 / 255.0, 1.6 / 255.0, w1.b);
   float base = w1.b * ZTOP, top = max(w1.a * ZTOP, base + 0.12), thick = top - base;
   // what kind of cloud: fibrous ice, heaps, or a sheet (smooth, or broken into cells)
   float cir = smoothstep(0.4, 0.75, iceF) * (1.0 - smoothstep(0.3, 0.6, cum));
@@ -401,7 +418,7 @@ float cloudDensity(vec3 p, float cov, vec4 w1, vec4 w2, float fine, out float h)
   // Scud: under a deck that is raining, the wet air below the base condenses into ragged shreds that hang
   // and race along beneath it, dark against the cloud above (each is lit only from underneath and the side).
   float under = base - p.z;
-  if (under > 0.02 && under < 0.5 && heap < 0.9 && cir < 0.9 && cov > 0.5) {
+  if (under > 0.02 && under < 0.5 && heap < 0.9 && cir < 0.9 && cov > 0.5 && grounded < 0.5) {
     float wet = smoothstep(0.03, 0.25, wcDecode(w1.g)) * (1.0 - heap) * (1.0 - cir) * smoothstep(0.5, 0.9, cov);
     if (wet < 0.01) return 0.0;
     vec3 qs = vec3(ROT_C * (p.xy - gDrift.xy), (p.z - 2.0 * u_rise) * 1.6);
@@ -417,7 +434,7 @@ float cloudDensity(vec3 p, float cov, vec4 w1, vec4 w2, float fine, out float h)
     gOver = 0.6 * under;
     return sat(u) * 0.85;
   }
-  if (p.z < base - 0.12 || p.z > top + 0.2 + 0.3 * thick * vary) return 0.0;
+  if ((p.z < base - 0.12 && grounded < 0.5) || p.z > top + 0.2 + 0.3 * thick * vary) return 0.0;
   vec3 q = vec3(p.xy - gDrift.xy, p.z - u_rise);
   // (In a sheet the large noise is read as columns, nearly the same all the way up: a deep rain cloud is then
   // thick here and thin there right through, and lets more light down in one place than another. Read as it
@@ -440,11 +457,11 @@ float cloudDensity(vec3 p, float cov, vec4 w1, vec4 w2, float fine, out float h)
   // a sheet's top and base are not planes either: they swell and sag gently over a few kilometres
   if (heap < 1.0) {
     float amp = min(0.3 * thick, 0.2) * (1.0 - heap);
-    base += (cA.z - 0.5) * amp * 0.7;
+    base += (cA.z - 0.5) * amp * 0.7 * (1.0 - grounded);
     top += (sA - 0.5) * amp * 1.5;
     thick = max(top - base, 0.08);
   }
-  if (p.z < base - 0.02 || p.z > top + 0.02) return 0.0;
+  if ((p.z < base - 0.02 && grounded < 0.5) || p.z > top + 0.02) return 0.0;
   h = sat((p.z - base) / thick);
 
   // meso scale: cloudlets, cells and turrets ... or cirrus fibres, long along the layer's wind and hooked
@@ -505,6 +522,12 @@ float cloudDensity(vec3 p, float cov, vec4 w1, vec4 w2, float fine, out float h)
   // (a layer of cells is a layer of lenses: each thickest in its middle, rounding off above and below)
   strat = mix(strat, pow(4.0 * h * (1.0 - h), 0.7), cell);
   float cumu = smoothstep(0.0, 0.05, h) * (1.0 - smoothstep(mix(0.62, 0.86, deep), 1.0, h));
+  // (cloud on the ground has no underside: it is full down to where it meets the ground)
+  if (grounded > 0.0) {
+    float topOnly = 1.0 - smoothstep(0.6, 1.0, h);
+    strat = mix(strat, topOnly, grounded);
+    cumu = mix(cumu, 1.0 - smoothstep(mix(0.62, 0.86, deep), 1.0, h), grounded);
+  }
   float prof = mix(strat, cumu, heap);
   float covH = min(cov * mix(1.12, mix(1.2 - 0.85 * h * h, 1.12 - 0.3 * h * h, deep), heap), 1.0);
   float t = 1.0 - covH;
@@ -529,7 +552,7 @@ float cloudDensity(vec3 p, float cov, vec4 w1, vec4 w2, float fine, out float h)
     dq += (B.gba - 0.4) * 0.35 * (1.0 - cir);
     vec4 D = textureLod(u_detail, dq, lodD);
     float dr = sat((D.r - 0.23) / 0.51);
-    float billow = mix(dr, 1.0 - dr, sat(h * 3.5));
+    float billow = mix(dr, 1.0 - dr, sat(h * 3.5 + grounded));
     er = mix(mix(0.22, 0.30, cell), 0.42, heap) * mix(billow, sat((D.b - 0.255) / 0.48) * 0.9, cir) * mix(1.0, 0.6, cir);
     // (the underside of a sheet is finer-grained than its cells: wisps and tatters a hundred metres across)
     gThick *= mix(1.0, 0.7 + 0.6 * dr, uneven * 0.7);
@@ -871,7 +894,8 @@ void main() {
   vec2 xy = (gl_FragCoord.xy / u_size - 0.5) * u_span;
   vec3 L = u_light;
   float lz = max(L.z, 0.07);
-  vec3 p = vec3(xy, max(demH(xy, u_span / u_size.x), 0.0));
+  // (the ground, in the weather's own heights)
+  vec3 p = vec3(xy, demH(xy, u_span / u_size.x) - u_zOff);
   gFoot = u_span / u_size.x;
   float tau = 0.0;
   float j = texelFetch(u_blue, ivec2(mod(gl_FragCoord.xy, 64.0)), 0).r;       // (the same every time: shadows that don't shimmer)
@@ -1154,6 +1178,9 @@ uniform mat3 u_starCam;          // side view: the frame the night sky is seen i
 uniform float u_starVis;
 uniform float u_milkyK;
 uniform vec3 u_nightAir;
+uniform vec4 u_flash[3];         // lightning: where (km) and how bright ...
+uniform float u_flashLen[3];     // ... and how far its channel reaches down
+uniform vec3 u_flashCol;
 layout(location = 0) out vec4 o;
 layout(location = 1) out vec4 oDepth;
 
@@ -1267,7 +1294,7 @@ vec3 discs(vec3 rd) {
 vec2 cloudLight(vec3 p) {
   vec2 suv = p.xy / u_shadowSpan + 0.5;
   vec3 lw;
-  vec4 lv = lightVol(p, lw);
+  vec4 lv = lightVol(toBox(p), lw);
   float tauCoarse = mix(lw.x, lv.x, u_sunAbove);
   float tau = tauCoarse;
   if (all(greaterThan(suv, vec2(0.01))) && all(lessThan(suv, vec2(0.99)))) {
@@ -1300,6 +1327,23 @@ vec3 hazed(vec3 col, vec3 ro, vec3 rd, float t) {
 vec3 imagery(vec2 tuv) { return textureLod(u_day, tuv, 0.0).rgb; }
 // what the ground reflects: those colours (which run dark), lifted to plausible albedos
 vec3 albedoOf(vec3 tex) { return 1.0 - exp(-2.0 * pow(tex, vec3(1.05))); }
+
+// Lightning's light on the ground: a channel standing over the land lights it like a lamp, a flash in the
+// cloud through the cloud's base, broadly and more softly.
+vec3 flashOnGround(vec3 p, vec3 n) {
+  vec3 e = vec3(0.0);
+  for (int k = 0; k < 3; k++) {
+    if (u_flash[k].w < 0.001) continue;
+    vec3 f = u_flash[k].xyz;
+    float L = u_flashLen[k];
+    vec3 dv = vec3(f.xy, clamp(p.z, f.z - L, f.z)) - p;
+    float fd = max(length(dv), 1e-3);
+    float facing = max(dot(n, dv / fd), 0.0) * 0.75 + 0.25;
+    float g = L > 0.0 ? 1.0 / (1.0 + fd * fd * 1.2) + 0.15 / (1.0 + fd * fd * 0.05) : 0.3 / (1.0 + fd * fd * 0.025);
+    e += u_flash[k].w * g * facing;
+  }
+  return e * u_flashCol * 0.02;
+}
 
 // the ground where the ray meets it, t along the ray
 vec3 groundColor(vec3 ro, vec3 rd, float t) {
@@ -1350,6 +1394,7 @@ vec3 groundColor(vec3 ro, vec3 rd, float t) {
   vec3 E = sun * (max(dot(n, u_light), 0.0) * sh + max(u_light.z, 0.0) * max(cl.y - cl.x, 0.0) * 0.8)
          + dome * PI * (0.5 + 0.5 * n.z) * open * mix(0.3, 1.0, cl.y);
   vec3 col = alb * E / PI;
+  if (u_flash[0].w > 0.001) col += alb * flashOnGround(p, n);
   // city lights at night: warm points scattered through the lit area, not a glowing sheet
   if (u_night > 0.005) {
     float lit = pow(textureLod(u_nightTex, tuv, 0.0).r, 2.2);
@@ -1507,7 +1552,9 @@ export const CLOUD_FS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp sampler2D;
 precision highp sampler3D;
+precision highp sampler2DArray;
 ${COMMON}
+${DEM}
 ${CLOUD}
 ${LIGHTVOL}
 ${BLUE}
@@ -1521,17 +1568,22 @@ uniform sampler2D u_sceneDepth;
 uniform vec2 u_bands[6];
 uniform vec4 u_bDrift[6];
 uniform vec2 u_bDir[6];
+uniform vec2 u_lShift[6];        // how far each band's clouds have drifted since the light was swept through them (km)
 uniform int u_nbands;
 uniform int u_maxSteps;
 uniform int u_lightSteps;
 uniform float u_fill;             // how much open sky there is around (0 under an overcast)
 uniform float u_far;
+uniform float u_zLow;             // the lowest ground, in the weather's heights (cloud resting on the ground reaches down to it)
 uniform vec3 u_cityCol;          // light from below at night (city lights on cloud bases)
-uniform vec4 u_flash[2];         // lightning inside the cloud: xyz (km), w intensity
-uniform vec3 u_flashCol;
+uniform vec4 u_flash[3];         // lightning: xyz (km, the scene's heights), w intensity ...
+uniform float u_flashLen[3];     // ... and how far it reaches straight down (a channel below the cloud's base)
 uniform float u_groundAlb;
 layout(location = 0) out vec4 o;
 layout(location = 1) out vec4 oEx;
+vec2 gLShift = vec2(0.0);
+// the light swept through the weather, read where this band's clouds were when it was swept
+vec4 lightAt(vec3 p, out vec3 below) { return lightVol(vec3(p.xy - gLShift, p.z), below); }
 
 float hg(float c, float g) { float g2 = g * g; return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5)); }
 // droplets: a sharp forward lobe (the glare around the sun through thin cloud), a broad one, a little back
@@ -1545,7 +1597,8 @@ void main() {
   vec2 frag = (floor(gl_FragCoord.xy) * 2.0 + u_jitter + 0.5);       // in full-size cloud pixels
   vec2 uv = frag / u_res;
   vec3 rd = rayDir(uv * 2.0 - 1.0);
-  vec3 ro = u_camPos;
+  // (marched in the weather's own heights: distances along the ray are the same in both)
+  vec3 ro = toBox(u_camPos);
   float tScene = texture(u_sceneDepth, uv).r;
   float tFar = min(tScene, u_far);
   float tNear = 0.0;
@@ -1563,18 +1616,24 @@ void main() {
   // the cloud box (and the edge values carried on toward the horizon)
   float M = BOX_HALF + 200.0;
   vec3 inv = 1.0 / (rd + vec3(1e-7));
-  vec3 t0 = (vec3(-M, -M, 0.0) - ro) * inv, t1 = (vec3(M, M, ZTOP) - ro) * inv;
+  vec3 t0 = (vec3(-M, -M, min(u_zLow, 0.0)) - ro) * inv, t1 = (vec3(M, M, ZTOP) - ro) * inv;
   vec3 tmin = min(t0, t1), tmax = max(t0, t1);
   tNear = max(tNear, max(max(tmin.x, tmin.y), tmin.z));
   tFar = min(tFar, min(min(tmax.x, tmax.y), tmax.z));
 
   vec3 Lsum = vec3(0.0);
-  float T = 1.0, dAcc = 0.0, wAcc = 0.0, halo = 0.0, bow = 0.0;
+  float T = 1.0, dAcc = 0.0, wAcc = 0.0, halo = 0.0, bow = 0.0, Fsum = 0.0;
   float cosT = dot(rd, u_light);
   float phW = phaseWater(cosT), phI = phaseIce(cosT);
   float phM = 0.6 * hg(cosT, 0.35) + 0.4 / (4.0 * PI);        // light that has scattered a few times: nearly even
-  float jit = blue(gl_FragCoord.xy, 0.0);
-  float jl = blue(gl_FragCoord.xy, 1.0);
+  float jit = blueSeq(frag, 0.0);
+  float jl = blueSeq(frag, 1.0);
+  // lightning, in the weather's heights
+  vec4 fls[3];
+  for (int k = 0; k < 3; k++) fls[k] = vec4(toBox(u_flash[k].xyz), u_flash[k].w);
+  bool anyFlash = u_flash[0].w + u_flash[1].w + u_flash[2].w > 0.001;
+  // (the side view cuts the clouds at the same straight plane as the ground, close to the ground: see below)
+  float gTop = u_demRange.y * u_demInfo.z - u_zOff + 1.5;
   vec3 dome = skyDome(), rim = skyRim();
   float mu0 = max(u_light.z, 0.0);
   // the light the ground sends back up: sunlit and skylit earth (snow far more)
@@ -1603,7 +1662,7 @@ void main() {
       float a = bA[b], c = bC[b];
       if (c <= a) continue;
       rest -= c - a;                      // (now: what lies beyond this band)
-      gDrift = u_bDrift[b]; gDir = u_bDir[b];
+      gDrift = u_bDrift[b]; gDir = u_bDir[b]; gLShift = u_lShift[b];
       float t = a, empty = 0.0, cap = 1e3, skin = 0.0, rainy = 0.0, gap = 0.0;
       // the last place known to be clear, and the nearer end of a stretch being searched for a cloud's edge
       float lo = a, hi = -1.0;
@@ -1637,7 +1696,12 @@ void main() {
         // along a surface no straighter than the cloud's
         float cutF = 1.0;
         if (u_cut.w > 0.5) {
-          float pd = planeDist(p.xy) + (textureLod(u_noise, vec3(p.xy / 25.6, 0.5), 1.0).a - 0.48) * 4.5;
+          // (... except near the ground, which the view cuts along the straight plane: there the cloud is cut
+          // along it too, so fog, low cloud and rain meet the ground's cut face instead of hanging out over
+          // nothing in front of it or standing back from it)
+          float wander = textureLod(u_noise, vec3(p.xy / 25.6, 0.5), 1.0).a - 0.48;
+          if (p.z < gTop) wander *= smoothstep(0.08, 1.3, p.z - (demH(p.xy) - u_zOff));
+          float pd = planeDist(p.xy) + wander * 4.5;
           cutF = smoothstep(-0.3, 0.3, pd - u_cut.z) * (1.0 - smoothstep(u_slab.x - min(u_slab.y, 1.5), u_slab.x, pd));
           if (cutF < 0.01) { cov = 0.0; precip = 0.0; }
         }
@@ -1728,10 +1792,10 @@ void main() {
           reach = s0;
         }
         vec3 lw, lw0;
-        vec4 lv = lightVol(p + u_light * reach, lw);
+        vec4 lv = lightAt(p + u_light * reach, lw);
         // (the cloud overhead and underfoot are read here, not out where the light comes from)
-        float ctot = columnTau(p.xy);
-        float tauUp = min(lightVol(p, lw0).y, ctot), tauDn = max(ctot - tauUp, 0.0);
+        float ctot = columnTau(p.xy - gLShift);
+        float tauUp = min(lightAt(p, lw0).y, ctot), tauDn = max(ctot - tauUp, 0.0);
         vec3 Fs = lightColor(p.z + u_elev);
         float ice = w2.g;
         float ph1 = mix(phW, phI, ice);
@@ -1774,17 +1838,10 @@ void main() {
         amb += mix(rim, dome, 0.5) * (0.55 * u_fill / (1.0 + GAM * 2.0 * -log(max(T, 1e-3))));
         // city lights on the cloud base at night
         amb += u_cityCol * (1.0 + GAM * tauUp) / den;
-        // lightning: a point of light deep in the cloud, diffused by the droplets around it, so the flash
-        // blooms through the cloud's own structure
-        float fl = 0.0;
-        for (int k = 0; k < 2; k++) {
-          if (u_flash[k].w < 0.001) continue;
-          float fd = length(p - u_flash[k].xyz);
-          fl += u_flash[k].w * exp(-fd * 0.12) / (1.0 + fd * fd * 0.012);
-        }
-        vec3 inScatter = Fs * sunTerm + amb + u_flashCol * fl * 0.012;
+        vec3 inScatter = Fs * sunTerm + amb;
         // droplets and crystals scatter nearly all the light that meets them; rain and snow a little less
-        vec3 S = (sc * 0.999 + (sr * 0.62 + ss * 0.9) * u_ext * 2.5) * inScatter;
+        float albedo = sc * 0.999 + (sr * 0.62 + ss * 0.9) * u_ext * 2.5;
+        vec3 S = albedo * inScatter;
         // What gets through this step. A sample at a cloud's edge stands for a footprint that is part cloud,
         // part clear air: light passes the clear part untouched and meets the cloud's own density in the rest.
         // (Taken as an even haze of the mean density instead, any trace of a dense cloud is opaque, so an edge
@@ -1792,6 +1849,19 @@ void main() {
         float Tc = fillC > 0.996 ? exp(-sCloud * dt) : (fillC > 0.004 ? 1.0 - fillC + fillC * exp(-sCloud / fillC * dt) : 1.0);
         float Tr = Tc * exp(-(se - sCloud) * dt);
         Lsum += T * (1.0 - Tr) * S / se;
+        // Lightning: light from the channel, diffused by the droplets around it, so a flash blooms through
+        // the cloud's own structure: blinding beside the channel, a glow through the whole storm. It is kept
+        // apart from the rest (oEx.a): the picture is built up over many frames, a flash lasts a few, and the
+        // composite adds this frame's flash light straight in.
+        if (anyFlash) {
+          float fl = 0.0;
+          for (int k = 0; k < 3; k++) {
+            if (fls[k].w < 0.001) continue;
+            float fd = length(p - vec3(fls[k].xy, clamp(p.z, fls[k].z - u_flashLen[k], fls[k].z)));
+            fl += fls[k].w * (1.0 / (1.0 + fd * fd * 1.6) + 0.06 * exp(-fd * 0.3));
+          }
+          Fsum += T * (1.0 - Tr) * albedo / se * fl;
+        }
         // what the halo and the rainbow need: thin, sunlit ice and rain on this ray
         float sunT = exp(-(mix(lw.x, lv.x, u_sunAbove) + tauL));
         halo += T * cloudSigma(d, water) * dt * smoothstep(0.55, 0.95, ice) * sunT;
@@ -1811,7 +1881,7 @@ void main() {
   // times the sky, would still show as a point through a thundercloud)
   T = clamp((T - 0.01) / 0.99, 0.0, 1.0);
   o = vec4(Lsum, T);
-  oEx = vec4(dc, halo, bow, 1.0);
+  oEx = vec4(dc, halo, bow, Fsum * 0.012);
 }`;
 
 // ------------------------------------------------------------------ temporal reconstruction
@@ -1827,6 +1897,14 @@ void main() {
 // true mean of them, up to a limit set by how fast the picture is changing: a still view goes on refining,
 // a moving one keeps to the last few and smooths each new sample with its neighbours instead (the noise is
 // blue: it is all between neighbouring pixels, and a little smoothing removes most of it).
+//
+// Two things keep it sharp and whole:
+//   - the history is read with a Catmull-Rom filter. The clouds drift a fraction of a pixel a frame, and
+//     history re-read bilinearly every frame is blurred a little more each time, along the wind: noise drawn
+//     out into streaks, and texture softened.
+//   - where the ground's outline passes (a ridge in front of a cloud deck), only what saw this pixel's own
+//     ground counts: a neighbour whose ray stopped on the ridge knows nothing of the cloud beyond it, and
+//     mixed in it leaves a gap of clear sky along every ridge, or cloud smeared over it.
 export const RESOLVE_FS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp sampler2D;
@@ -1834,6 +1912,7 @@ uniform sampler2D u_cur;       // this frame: half size in each direction
 uniform sampler2D u_curEx;
 uniform sampler2D u_hist;
 uniform sampler2D u_histEx;    // a: how many of its own samples a pixel's value stands for, / 32
+uniform sampler2D u_sceneDepth;     // distance to the ground (or the far sky) behind each screen pixel
 uniform mat4 u_invVP;
 uniform mat4 u_prevVP;
 uniform vec3 u_camPos;
@@ -1845,21 +1924,61 @@ uniform float u_clamp;         // how tightly history is held to what the new sa
 uniform float u_soft;          // how far a fresh sample is evened out with its neighbours (while things move)
 uniform float u_unit;          // the radiance that shows as mid-grey at this exposure (tolerances are in these units)
 uniform float u_reset;
+uniform float u_zOff;          // the weather's heights against the scene's
 uniform vec2 u_bands[6];
 uniform vec3 u_bVel[6];        // how far each layer moved since the last frame (km)
 uniform int u_nbands;
 layout(location = 0) out vec4 o;
 layout(location = 1) out vec4 oEx;
+
+float sceneAt(vec2 uv) { return texture(u_sceneDepth, uv).r; }
+// whether two distances to what lies behind are the same surface (1) or not (toward 0)
+float agree(float a, float b) { float r = abs(a - b) / max(min(a, b), 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
+// where this frame's ray for low-resolution texel i went
+vec2 rayUV(ivec2 i) { return (vec2(i) * 2.0 + u_jitter + 0.5) / u_res; }
+
+// Catmull-Rom, in five bilinear reads (the four corner taps, which weigh almost nothing, left out)
+vec4 catmull(sampler2D tex, vec2 uv, vec2 size) {
+  vec2 sp = uv * size, t1 = floor(sp - 0.5) + 0.5, f = sp - t1;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2, t12 = (t1 + w2 / w12) / size, t0 = (t1 - 1.0) / size, t3 = (t1 + 2.0) / size;
+  vec4 r = texture(tex, vec2(t0.x, t12.y)) * (w0.x * w12.y) + texture(tex, vec2(t12.x, t0.y)) * (w12.x * w0.y)
+         + texture(tex, t12) * (w12.x * w12.y)
+         + texture(tex, vec2(t3.x, t12.y)) * (w3.x * w12.y) + texture(tex, vec2(t12.x, t3.y)) * (w12.x * w3.y);
+  return r / (w0.x * w12.y + w12.x * w0.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
+}
+
 void main() {
   ivec2 px = ivec2(gl_FragCoord.xy);
   vec2 uv = gl_FragCoord.xy / u_res;
   ivec2 lo = px / 2;
   ivec2 lim = textureSize(u_cur, 0) - 1;
   bool fresh = all(equal(px - lo * 2, ivec2(u_jitter)));
-  // this frame's value here: its own ray, or its neighbours' (their rays pass half a pixel away)
-  vec2 luv = (gl_FragCoord.xy - u_jitter - 0.5 + 1.0) / (u_res);
-  vec4 c = fresh ? texelFetch(u_cur, min(lo, lim), 0) : texture(u_cur, luv);
-  vec4 ce = fresh ? texelFetch(u_curEx, min(lo, lim), 0) : texture(u_curEx, luv);
+  float dS = sceneAt(uv);
+  // this frame's value here: its own ray, or its neighbours' (their rays pass half a pixel away), counted by how
+  // near they pass and whether they saw the same ground
+  vec4 c, ce;
+  float have = 1.0;
+  if (fresh) { c = texelFetch(u_cur, min(lo, lim), 0); ce = texelFetch(u_curEx, min(lo, lim), 0); }
+  else {
+    vec2 f = (gl_FragCoord.xy - 0.5 - u_jitter) * 0.5;
+    ivec2 i0 = ivec2(floor(f));
+    vec2 w = f - vec2(i0);
+    c = vec4(0.0); ce = vec4(0.0);
+    float ws = 0.0, wa = 0.0;
+    for (int k = 0; k < 4; k++) {
+      ivec2 d = ivec2(k & 1, k >> 1);
+      ivec2 ii = clamp(i0 + d, ivec2(0), lim);
+      float bw = (d.x == 1 ? w.x : 1.0 - w.x) * (d.y == 1 ? w.y : 1.0 - w.y);
+      float a = agree(sceneAt(rayUV(ii)), dS);
+      float wt = bw * (a + 1e-4);
+      c += texelFetch(u_cur, ii, 0) * wt; ce += texelFetch(u_curEx, ii, 0) * wt;
+      ws += wt; wa += bw * a;
+    }
+    c /= ws; ce /= ws;
+    have = clamp(wa * 2.0, 0.0, 1.0);
+  }
   float one = fresh ? 1.0 / 32.0 : 0.0;
   if (u_reset > 0.5) { o = c; oEx = vec4(ce.rgb, one); return; }
   // where this bit of cloud was a frame ago
@@ -1867,19 +1986,47 @@ void main() {
   vec4 a = u_invVP * vec4(ndc, -1.0, 1.0), b = u_invVP * vec4(ndc, 1.0, 1.0);
   vec3 rd = normalize(b.xyz / b.w - a.xyz / a.w);
   vec3 p = u_camPos + rd * min(ce.r, 400.0);
-  for (int i = 0; i < 6; i++) { if (i >= u_nbands) break; if (p.z >= u_bands[i].x - 0.1 && p.z <= u_bands[i].y + 0.1) { p -= u_bVel[i]; break; } }
+  float pz = p.z - u_zOff;
+  // (only cloud drifts: where this pixel shows the ground or the sky, it stays put)
+  float drifts = smoothstep(0.997, 0.94, c.a);
+  for (int i = 0; i < 6; i++) { if (i >= u_nbands) break; if (pz >= u_bands[i].x - 0.1 && pz <= u_bands[i].y + 0.1) { p -= u_bVel[i] * drifts; break; } }
   vec4 pc = u_prevVP * vec4(p, 1.0);
   vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
   bool lost = any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0))) || pc.w <= 0.0;
   if (lost) { o = c; oEx = vec4(ce.rgb, one); return; }
-  vec4 h = texture(u_hist, puv), he = texture(u_histEx, puv);
-  // the range the neighbourhood allows, and its mean
-  vec4 mn = c, mx = c, sum = vec4(0.0);
-  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-    vec4 s = texelFetch(u_cur, clamp(lo + ivec2(x, y), ivec2(0), lim), 0);
-    mn = min(mn, s); mx = max(mx, s); sum += s;
+  // The history there. Its four nearest texels say whether it saw this pixel's ground; where they all did, it
+  // is read sharp (and kept within those four, so the filter can't ring); where some didn't, only those
+  // that did are used.
+  vec2 hs = vec2(textureSize(u_hist, 0));
+  vec2 hp = puv * hs - 0.5;
+  ivec2 h0 = ivec2(floor(hp));
+  vec2 hw = hp - vec2(h0);
+  vec4 hb = vec4(0.0), heb = vec4(0.0), hmn = vec4(1e9), hmx = vec4(-1e9);
+  float hbw = 0.0, agMin = 1.0, agSum = 0.0;
+  for (int k = 0; k < 4; k++) {
+    ivec2 d = ivec2(k & 1, k >> 1);
+    ivec2 ii = clamp(h0 + d, ivec2(0), ivec2(hs) - 1);
+    float bw = (d.x == 1 ? hw.x : 1.0 - hw.x) * (d.y == 1 ? hw.y : 1.0 - hw.y);
+    float ag = agree(sceneAt((vec2(ii) + 0.5) / hs), dS);
+    vec4 hv = texelFetch(u_hist, ii, 0);
+    hmn = min(hmn, hv); hmx = max(hmx, hv);
+    float wt = bw * (ag + 1e-4);
+    hb += hv * wt; heb += texelFetch(u_histEx, ii, 0) * wt; hbw += wt;
+    agMin = min(agMin, ag); agSum += bw * ag;
   }
-  if (fresh && u_soft > 0.0) c = mix(c, sum / 9.0, u_soft);
+  vec4 he = heb / hbw;
+  vec4 h = agMin > 0.7 ? clamp(catmull(u_hist, puv, hs), hmn, hmx) : hb / hbw;
+  float histOK = clamp(agSum * 2.0, 0.0, 1.0);
+  // the range the neighbourhood allows (of the rays that saw the same ground), and its mean
+  vec4 mn = c, mx = c, sum = c;
+  float sn = 1.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    ivec2 ii = clamp(lo + ivec2(x, y), ivec2(0), lim);
+    if (agree(sceneAt(rayUV(ii)), dS) < 0.3) continue;
+    vec4 s = texelFetch(u_cur, ii, 0);
+    mn = min(mn, s); mx = max(mx, s); sum += s; sn += 1.0;
+  }
+  if (fresh && u_soft > 0.0) c = mix(c, sum / sn, u_soft);
   // (with nothing moving the history is right and is left alone: held to the coarse new picture it would
   // lose the detail it has gathered, in blocks)
   // (... nor the thin bright rim of a cloud against the sun, which most frames' rays pass either side of)
@@ -1891,20 +2038,83 @@ void main() {
   vec4 hc = clamp(h, mn - ext, mx + ext);
   // history that had to be pulled far back into range was wrong: trust the new picture more there
   float off = clamp(length(h - hc) / (length(ext) + 1e-4), 0.0, 1.0);
-  float n = he.a * 32.0 * (1.0 - off);
+  float n = he.a * 32.0 * (1.0 - off) * histOK;
   float alpha, n1;
   if (fresh) {
     // the mean of the samples so far ...
     alpha = max(1.0 / (n + 1.0), u_alpha);
     n1 = min(n + 1.0, 1.0 / u_alpha);
   } else {
-    // ... and until a pixel has a sample of its own, its neighbours' speak for it
-    alpha = max(1.0 - u_keep, 0.5 * (1.0 - smoothstep(0.0, 1.0, n)));
+    // ... and until a pixel has a sample of its own, its neighbours' speak for it (if they saw its ground)
+    alpha = max(1.0 - u_keep, 0.5 * (1.0 - smoothstep(0.0, 1.0, n))) * have;
     n1 = min(n, 1.0 / u_alpha);
   }
-  alpha = max(alpha, off * 0.6);
+  alpha = max(alpha, off * 0.6 * have);
+  // (nothing here can be trusted: neither the history nor a neighbour saw this ground. The neighbours' guess
+  // is the better one; the pixel's own ray comes round within the cycle.)
+  if (!fresh && histOK < 0.05 && have < 0.05) alpha = 1.0;
   o = mix(hc, c, alpha);
-  oEx = vec4(mix(he.r, ce.r, max(alpha, 0.3)), mix(he.gb, ce.gb, max(alpha, 0.12)), n1 / 32.0);
+  oEx = vec4(mix(he.r, ce.r, max(alpha, 0.3 * have)), mix(he.gb, ce.gb, max(alpha, 0.12 * have)), n1 / 32.0);
+}`;
+
+// The cloud image as it is shown: what grain is left after the build-up, smoothed out where neighbouring
+// pixels agree to within a few percent (and saw the same ground), while edges, the cloud's own texture and
+// anything brighter or darker than that stay as they are. Only the copy that is shown: the build-up itself
+// keeps every sample as it was, so nothing is blurred twice.
+export const TIDY_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_cloud;
+uniform sampler2D u_cloudEx;
+uniform sampler2D u_sceneDepth;
+uniform vec2 u_res;
+uniform float u_exposure;
+layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 oEx;
+const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+float agree(float a, float b) { float r = abs(a - b) / max(min(a, b), 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
+void main() {
+  ivec2 px = ivec2(gl_FragCoord.xy);
+  ivec2 lim = textureSize(u_cloud, 0) - 1;
+  vec4 c0 = texelFetch(u_cloud, px, 0);
+  vec4 e0 = texelFetch(u_cloudEx, px, 0);
+  oEx = e0;
+  if (c0.a > 0.995) { o = c0; return; }               // (no cloud here)
+  float d0 = texture(u_sceneDepth, gl_FragCoord.xy / u_res).r;
+  float l0 = dot(c0.rgb, LUM) * u_exposure;
+  // (looser while the pixel still stands for few samples of its own, and is noisier)
+  float tol = mix(0.11, 0.045, clamp(e0.a * 32.0 / 12.0, 0.0, 1.0));
+  vec4 s = c0;
+  float ws = 1.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) continue;
+    ivec2 q = clamp(px + ivec2(x, y), ivec2(0), lim);
+    vec4 c = texelFetch(u_cloud, q, 0);
+    float dl = (dot(c.rgb, LUM) * u_exposure - l0) / (tol * (l0 + 0.04) + 0.003);
+    float dt = (c.a - c0.a) / 0.05;
+    float w = exp(-0.5 * (dl * dl + dt * dt)) * (x == 0 || y == 0 ? 0.6 : 0.36);
+    w *= agree(texture(u_sceneDepth, (vec2(q) + 0.5) / u_res).r, d0);
+    s += c * w; ws += w;
+  }
+  o = s / ws;
+}`;
+
+// The cloud image again at another size (the view adapting its resolution): the history is carried over
+// instead of started afresh, so a change of size never shows as a burst of grain.
+export const COPY_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_a;
+uniform sampler2D u_b;
+uniform vec2 u_res;
+layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 oEx;
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  o = texture(u_a, uv);
+  vec4 e = texture(u_b, uv);
+  // (a resampled pixel stands for fewer samples of its own: new ones refine it quickly)
+  oEx = vec4(e.rgb, e.a * 0.5);
 }`;
 
 // ------------------------------------------------------------------ final image
@@ -1928,8 +2138,13 @@ uniform vec3 u_sunCol;
 uniform vec3 u_moonDir;
 uniform vec3 u_moonCol;
 uniform float u_exposure;
-uniform vec4 u_flash[2];       // xyz position (km), w intensity
+uniform vec4 u_flash[3];       // lightning: xyz position (km), w intensity ...
+uniform float u_flashLen[3];   // ... and how far it reaches straight down (a channel below the cloud)
 uniform vec3 u_flashCol;
+uniform sampler2D u_curEx;     // this frame's quarter of the cloud image: a = the lightning in the cloud
+uniform vec2 u_curRes;
+uniform vec2 u_jitter;         // which pixel of each 2x2 block of the cloud image this frame's rays went through
+uniform float u_flashOn;
 uniform float u_rays;          // crepuscular ray strength
 uniform float u_far;
 uniform vec3 u_glare;          // the sun's place on screen (uv), and whether it is in front of the camera
@@ -1960,6 +2175,7 @@ vec3 ring(float ang, vec3 r0, float w) {
 // centre. Where the ground's outline crosses a texel (a ridge against a cloud deck) plain filtering would
 // smear cloud over the ridge and leave a blocky gap around it, so there the four nearest texels are weighed
 // by how well the ground they saw agrees with the ground at this pixel.
+float agreeD(float a, float b) { float r = abs(a - b) / max(min(a, b), 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
 vec4 cloudAt(vec2 uv, float sceneT, out vec4 ex) {
   vec2 f = uv * u_cloudRes - 0.5;
   vec2 i0 = floor(f), w = f - i0;
@@ -1968,14 +2184,52 @@ vec4 cloudAt(vec2 uv, float sceneT, out vec4 ex) {
                 texture(u_bgDepth, vec2(c00.x, c11.y)).r, texture(u_bgDepth, c11).r);
   vec4 r = abs(d - sceneT) / max(min(d, vec4(sceneT)), 0.1);
   if (all(lessThan(r, vec4(0.03)))) { ex = texture(u_cloudEx, uv); return texture(u_cloud, uv); }
-  vec4 k = vec4((1.0 - w.x) * (1.0 - w.y), w.x * (1.0 - w.y), (1.0 - w.x) * w.y, w.x * w.y) / (1.0 + 900.0 * r * r) + 1e-6;
+  vec4 ag = 1.0 / (1.0 + 900.0 * r * r);
+  ivec2 lim = ivec2(u_cloudRes) - 1;
+  // None of the four saw this pixel's ground (a sliver of sky between ridges, a crest thinner than a texel):
+  // the nearest texel a little further out that did. Weighed regardless, they put a seam of the wrong thing
+  // all along the outline: clear sky round a ridge standing in cloud, or cloud over it.
+  if (max(max(ag.x, ag.y), max(ag.z, ag.w)) < 0.3) {
+    float best = -1e9;
+    ivec2 bi = clamp(ivec2(i0), ivec2(0), lim);
+    for (int y = -1; y <= 2; y++) for (int x = -1; x <= 2; x++) {
+      ivec2 ii = clamp(ivec2(i0) + ivec2(x, y), ivec2(0), lim);
+      vec2 off = vec2(ii) - f;
+      float sc = agreeD(texture(u_bgDepth, (vec2(ii) + 0.5) / u_cloudRes).r, sceneT) - 0.03 * dot(off, off);
+      if (sc > best) { best = sc; bi = ii; }
+    }
+    ex = texelFetch(u_cloudEx, bi, 0);
+    return texelFetch(u_cloud, bi, 0);
+  }
+  vec4 k = vec4((1.0 - w.x) * (1.0 - w.y), w.x * (1.0 - w.y), (1.0 - w.x) * w.y, w.x * w.y) * ag + 1e-6;
   k /= k.x + k.y + k.z + k.w;
-  ivec2 lim = ivec2(u_cloudRes) - 1, a = clamp(ivec2(i0), ivec2(0), lim), b = clamp(ivec2(i0) + 1, ivec2(0), lim);
+  ivec2 a = clamp(ivec2(i0), ivec2(0), lim), b = clamp(ivec2(i0) + 1, ivec2(0), lim);
   ex = k.x * texelFetch(u_cloudEx, a, 0) + k.y * texelFetch(u_cloudEx, ivec2(b.x, a.y), 0)
      + k.z * texelFetch(u_cloudEx, ivec2(a.x, b.y), 0) + k.w * texelFetch(u_cloudEx, b, 0);
   return k.x * texelFetch(u_cloud, a, 0) + k.y * texelFetch(u_cloud, ivec2(b.x, a.y), 0)
        + k.z * texelFetch(u_cloud, ivec2(a.x, b.y), 0) + k.w * texelFetch(u_cloud, b, 0);
 }
+
+// This frame's lightning in the cloud, from the quarter of the cloud image marched this frame (a flash is over
+// long before the picture could build up over frames), softened over a few texels (its light is diffuse
+// anyway) and only from rays that saw this pixel's ground.
+float flashAt(vec2 uv, float sceneT) {
+  vec2 f = (uv * u_cloudRes - 0.5 - u_jitter) * 0.5;
+  vec2 i0 = floor(f);
+  ivec2 lim = ivec2(u_curRes) - 1;
+  float s = 0.0, ws = 0.0;
+  for (int y = -1; y <= 2; y++) for (int x = -1; x <= 2; x++) {
+    ivec2 ii = clamp(ivec2(i0) + ivec2(x, y), ivec2(0), lim);
+    vec2 dd = vec2(ii) - f;
+    float bw = exp(-dot(dd, dd) * 0.8);
+    float wt = bw * (agreeD(texture(u_bgDepth, (vec2(ii) * 2.0 + u_jitter + 0.5) / u_cloudRes).r, sceneT) + 1e-4);
+    s += texelFetch(u_curEx, ii, 0).a * wt;
+    ws += wt;
+  }
+  return s / ws;
+}
+// the nearest point of a lightning light: a point in the cloud, or a channel reaching down from it
+vec3 flashPoint(int k, vec3 p) { vec4 f = u_flash[k]; return vec3(f.xy, clamp(p.z, f.z - u_flashLen[k], f.z)); }
 
 void main() {
   vec2 uv = gl_FragCoord.xy / u_res;
@@ -1994,7 +2248,7 @@ void main() {
   // (and the haze under cloud glows only with what the cloud lets down: dimmer than under open sky, and grey)
   if (T < 0.998 && fh > 0.002) {
     vec3 ph = u_camPos + rd * (0.5 * min(ex.r, 60.0));
-    vec3 lw; vec4 lvh = lightVol(vec3(ph.xy, clamp(ph.z, 0.05, 3.0)), lw);
+    vec3 lw; vec4 lvh = lightVol(vec3(ph.xy, clamp(ph.z - u_zOff, 0.05, 3.0)), lw);
     float lit = 1.0 / (1.0 + 0.11 * mix(lw.x, lvh.x, u_sunAbove));
     hazeCol = mix(vec3(dot(hazeCol, vec3(0.2126, 0.7152, 0.0722))), hazeCol, 0.3 + 0.7 * lit) * mix(0.25, 1.0, lit);
   }
@@ -2062,16 +2316,34 @@ void main() {
     col += lightColor(1.0) * ((p1 + p2) * 0.12 - alex * 0.012) * bow;
   }
 
-  // lightning lights the air around it
-  for (int i = 0; i < 2; i++) {
-    vec4 f = u_flash[i];
-    if (f.w < 0.001) continue;
-    // (the cloud itself is lit in the cloud pass) the ray passing close by, through air and rain
-    vec3 toF = f.xyz - u_camPos;
-    float tc = max(dot(toF, rd), 0.0);
-    float miss = length(toF - rd * tc);
-    float air = (exp(-miss * miss / 4.0) * 0.010 + exp(-miss / 6.0) * 0.0015) * T;
-    col += u_flashCol * f.w * air * 0.22;
+  // lightning: the cloud lit from within by this frame's flashes, and the air and rain round the channel
+  if (u_flashOn > 0.5) {
+    col += u_flashCol * flashAt(uv, sceneT);
+    for (int i = 0; i < 3; i++) {
+      vec4 f = u_flash[i];
+      if (f.w < 0.001) continue;
+      // (the ray's nearest pass by the light: by a point, or by a channel standing straight down)
+      vec3 toF = f.xyz - u_camPos;
+      float tc = max(dot(toF, rd), 0.0);
+      if (u_flashLen[i] > 0.0) {
+        // closest approach between the ray and the channel standing below the cloud, by a few steps along it
+        // (and only where the ray gets that far: not through the ground in front)
+        float best = 1e9;
+        for (int k = 0; k <= 8; k++) {
+          vec3 q = vec3(f.xy, f.z - u_flashLen[i] * float(k) / 8.0) - u_camPos;
+          float tq = dot(q, rd);
+          if (tq <= 0.0 || tq > sceneT + 0.05) continue;
+          best = min(best, length(q - rd * tq));
+        }
+        float air = (exp(-best * best / 0.3) * 0.025 + exp(-best / 2.0) * 0.003) * T;
+        col += u_flashCol * f.w * air * 0.22;
+        continue;
+      }
+      if (tc > sceneT + 0.05) continue;
+      float miss = length(toF - rd * tc);
+      float air = (exp(-miss * miss / 2.0) * 0.002 + exp(-miss / 4.0) * 0.0004) * T;
+      col += u_flashCol * f.w * air * 0.22;
+    }
   }
 
   // the sun's glare in the eye (or the lens): what is left of the disc after the cloud in front of it
@@ -2097,28 +2369,61 @@ void main() {
 }`;
 
 // ------------------------------------------------------------------ lightning bolts
+// Each path of a flash's channel is a strip, mitred at its joints in screen space so that, added on to the
+// picture, no joint is lit twice (that drew a bead at every kink). The leader reveals the channel from where
+// it began; the strokes light the main channel, the branches, and a fork to a second contact, each by itself.
 export const BOLT_VS = /* glsl */ `#version 300 es
-in vec3 a_a;
-in vec3 a_b;
-in vec2 a_corner;    // x along 0..1, y side -1..1
-in float a_w;        // width scale
+in vec3 a_prev;
+in vec3 a_cur;
+in vec3 a_next;
+in vec4 a_attr;      // side (-1, 1), width, class (0 main channel, 1 branch, 2 fork to the ground), km along the channel
+in float a_tip;      // 0 where this path leaves its parent .. 1 at its end
 uniform mat4 u_vp;
 uniform vec2 u_res;
-uniform float u_width;
-out vec2 v_q;
-out float v_w;
+uniform float u_width;       // half-width, px
+uniform vec3 u_camPos;
+uniform vec2 u_push;         // side view: a storm in the cut-away part flashes on the face of the cut
+out float v_side;
+out float v_cls;
+out float v_s;
+out float v_tip;
+out float v_dist;
+out float v_dead;
+vec2 scr(vec4 c) { return c.xy / c.w * u_res * 0.5; }
+// Channel close to the eye or behind it: each point is brought forward along its path to 50 m in front, and
+// a point with nothing in front of it on either side is dropped (the triangles it belongs to are discarded):
+// projected as they stand, they would be drawn as slivers across the whole picture.
+const float NEAR_W = 0.05;
+vec4 clipTo(vec4 a, vec4 b) { return mix(a, b, (NEAR_W - a.w) / (b.w - a.w)); }
 void main() {
-  vec4 ca = u_vp * vec4(a_a, 1.0), cb = u_vp * vec4(a_b, 1.0);
-  vec2 sa = ca.xy / ca.w * u_res * 0.5, sb = cb.xy / cb.w * u_res * 0.5;
-  vec2 dir = normalize(sb - sa + 1e-5);
-  vec2 nrm = vec2(-dir.y, dir.x);
-  float w = u_width * a_w;
-  vec4 c = mix(ca, cb, a_corner.x);
-  vec2 off = nrm * a_corner.y * w + dir * (a_corner.x * 2.0 - 1.0) * w * 0.5;
-  c.xy += off / (u_res * 0.5) * c.w;
+  vec3 pv = a_prev, cu = a_cur, nx = a_next;
+  pv.xy += u_push; cu.xy += u_push; nx.xy += u_push;
+  vec4 cp = u_vp * vec4(pv, 1.0), cc = u_vp * vec4(cu, 1.0), cn = u_vp * vec4(nx, 1.0);
+  v_dead = 0.0;
+  if (cc.w < NEAR_W) {
+    if (cn.w >= NEAR_W) cc = clipTo(cc, cn);
+    else if (cp.w >= NEAR_W) cc = clipTo(cc, cp);
+    else { v_dead = 1.0; gl_Position = vec4(0.0, 0.0, 2.0, 1.0); v_side = 0.0; v_cls = 0.0; v_s = 0.0; v_tip = 0.0; v_dist = 0.0; return; }
+  }
+  if (cp.w < NEAR_W) cp = clipTo(cp, cc);
+  if (cn.w < NEAR_W) cn = clipTo(cn, cc);
+  vec2 sp = scr(cp), sc = scr(cc), sn = scr(cn);
+  vec2 d0 = sc - sp, d1 = sn - sc;
+  float l0 = length(d0), l1 = length(d1);
+  d0 = l0 > 1e-3 ? d0 / l0 : (l1 > 1e-3 ? d1 / l1 : vec2(1.0, 0.0));
+  d1 = l1 > 1e-3 ? d1 / l1 : d0;
+  vec2 tg = d0 + d1;
+  tg = length(tg) > 1e-3 ? normalize(tg) : d0;
+  vec2 nrm = vec2(-tg.y, tg.x);
+  float miter = 1.0 / max(dot(nrm, vec2(-d0.y, d0.x)), 0.45);
+  vec4 c = cc;
+  c.xy += nrm * (a_attr.x * u_width * a_attr.y * miter) / (u_res * 0.5) * c.w;
   gl_Position = c;
-  v_q = vec2(a_corner.y, 0.0);
-  v_w = a_w;
+  v_side = a_attr.x;
+  v_cls = a_attr.z;
+  v_s = a_attr.w;
+  v_tip = a_tip;
+  v_dist = length(cu - u_camPos);
 }`;
 
 export const BOLT_FS = /* glsl */ `#version 300 es
@@ -2126,13 +2431,43 @@ precision highp float;
 precision highp sampler2D;
 uniform vec3 u_col;
 uniform float u_i;
-in vec2 v_q;
-in float v_w;
+uniform float u_pass;        // 0 bloom, 1 glow, 2 core
+uniform vec4 u_bright;       // main channel, branches, fork, the leader's tip
+uniform vec2 u_reveal;       // how far along the channel the leader has come (km), and how long its bright tip is
+uniform vec2 u_res;
+uniform float u_hazeK;
+uniform float u_stylize;     // the side view's diagram: the channel shows faintly through the cloud's cut face
+uniform sampler2D u_depth;   // the ground's distance behind each pixel
+uniform sampler2D u_cloud;   // a: what the cloud on this line of sight lets through
+uniform sampler2D u_cloudEx; // r: how far off that cloud is
+in float v_side;
+in float v_cls;
+in float v_s;
+in float v_tip;
+in float v_dist;
+in float v_dead;
 out vec4 o;
 void main() {
-  float d = abs(v_q.x);
-  float core = smoothstep(0.22, 0.0, d);
-  float glow = exp(-d * d * 7.0) * 0.5;
-  vec3 c = mix(u_col, vec3(1.0), core) * (core + glow) * u_i;
-  o = vec4(c, 0.0);
+  if (v_dead > 1e-4 || v_s > u_reveal.x) discard;
+  vec2 uv = gl_FragCoord.xy / u_res;
+  if (v_dist > texture(u_depth, uv).r * 1.002 + 0.03) discard;        // behind the ground
+  // whole in front of the cloud on this line of sight; inside or behind it, what the cloud lets through
+  float T = clamp(texture(u_cloud, uv).a, 0.0, 1.0), dc = texture(u_cloudEx, uv).r;
+  // (rain is spread along the line of sight, much of it behind the channel: a bolt shows through a curtain of
+  // rain, dimmed, and is lost only in the body of the cloud)
+  float vis = mix(1.0, sqrt(T), smoothstep(dc - 0.5, dc + 0.4, v_dist));
+  vis = max(vis, 0.3 * u_stylize);
+  float b = v_cls < 0.5 ? u_bright.x : (v_cls < 1.5 ? u_bright.y : u_bright.z);
+  // the leader's tip is its brightest part while it steps down
+  if (u_reveal.y > 0.0) b += u_bright.w * smoothstep(u_reveal.x - u_reveal.y, u_reveal.x, v_s);
+  // (a branch dims toward its end)
+  b *= mix(1.0, 0.3, v_tip * v_tip * step(0.5, v_cls) * step(v_cls, 1.5));
+  float d = abs(v_side);
+  float prof = u_pass < 0.5 ? exp(-d * d * 4.0) * (1.0 - d) : (u_pass < 1.5 ? exp(-d * d * 5.5) : smoothstep(1.0, 0.3, d));
+  // (a branch passing a stone's throw from the eye: its bloom, drawn a fixed width on the screen, would lay a
+  // wide wedge of light over everything)
+  if (u_pass < 0.5) prof *= smoothstep(0.1, 0.7, v_dist);
+  // farther through more air: dimmer
+  float air = mix(0.35, 1.0, exp(-v_dist * 0.012 * u_hazeK));
+  o = vec4(u_col * prof * b * vis * air * u_i, 0.0);
 }`;

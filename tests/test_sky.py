@@ -316,6 +316,63 @@ def test_browser_reads_the_light_under_cloud_and_the_anvil(tmp_path):
     assert out["fair"]["baseMax"] == 0
 
 
+JS_LIGHTNING = r"""
+import { Storm } from "%(bolts)s";
+import { synthThunder } from "%(audio)s";
+const s = new Storm();
+const out = { kinds: {}, channel: 0, n: 0, thunder: {} };
+for (let i = 0; i < 600; i++) {
+  s.flashes = [];
+  s.setCells([{ x: 8, y: 0, base: 1200, top: 12500, w: 1 }], 12.5, [10, 0], 0, 7);
+  s._spawn(s.cells[0], 0, () => 0);
+  const f = s.flashes.at(-1);
+  out.kinds[f.kind] = (out.kinds[f.kind] || 0) + 1;
+  out.n++;
+  if (f.strip) out.channel++;
+}
+for (const kind of ["cg", "ic"]) {
+  for (const d of [2, 10, 40]) {
+    s.flashes = [];
+    s.setCells([{ x: d, y: 0, base: 1200, top: 12500, w: 1 }], 12.5, [10, 0], 0, 7);
+    s._spawn(s.cells[0], 0, () => 0, kind);
+    const th = synthThunder(s.flashes.at(-1), [0, 0, 0.002], { sampleRate: 8000 });
+    if (!th) { out.thunder[kind + d] = null; continue; }
+    let peak = 0, bad = 0;
+    for (const ch of [th.L, th.R]) for (const v of ch) { if (!Number.isFinite(v)) bad++; peak = Math.max(peak, Math.abs(v)); }
+    out.thunder[kind + d] = { peak, bad, delay: th.delay, rMin: th.rMin, secs: th.L.length / 8000 };
+  }
+}
+console.log(JSON.stringify(out));
+"""
+
+
+def test_lightning_shows_channels_and_thunders(tmp_path):
+    """sky/bolts.js and sky/audio.js under Node: most flashes show a channel, and each is heard in time with it."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    js = Path(__file__).resolve().parents[1] / "mammatus/static/js/sky"
+    script = tmp_path / "lightning.mjs"
+    script.write_text(JS_LIGHTNING % {"bolts": (js / "bolts.js").as_posix(), "audio": (js / "audio.js").as_posix()})
+    run = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stderr[-2000:]
+    out = json.loads(run.stdout)
+    # more than half show a channel; some light the cloud from inside only; several kinds turn up
+    assert 0.55 < out["channel"] / out["n"] < 0.8
+    assert out["kinds"].get("ic", 0) > 0.2 * out["n"] and len(out["kinds"]) >= 5
+    # thunder: finite, louder close by, arriving later the farther off, and none from 40 km away
+    th = out["thunder"]
+    for k in ("cg2", "cg10", "ic2", "ic10"):
+        assert th[k] and th[k]["bad"] == 0 and 0 < th[k]["peak"] <= 1 and th[k]["secs"] > 1
+    assert th["cg2"]["peak"] > th["cg10"]["peak"] and th["cg2"]["delay"] < th["cg10"]["delay"]
+    assert th["cg40"] is None and th["ic40"] is None
+
+
 def test_sky_routes_need_login():
     from fastapi.testclient import TestClient
 

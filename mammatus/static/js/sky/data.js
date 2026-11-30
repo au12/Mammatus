@@ -70,9 +70,82 @@ export function decodeFrame(buf) {
 
 const wc = (c) => (c > 0 ? Math.pow(10, (c - 1) / 253 * 4.5 - 4) : 0);
 
+// Cloud and rain that reach the model's ground. The model knows the ground only in 3 km cells, smoother than the
+// real one: the levels under its ground hold nothing, though real valleys go down into them and real slopes
+// climb through them, and the cloud fades out above the model's ground: a gap of clear air over every slope a
+// deck lies against.
+//   - Precipitation in the lowest level above the model's ground falls on down to the bottom of the box.
+//   - A deck that hills reach up into (its base, in the columns round about, is lower than these columns'
+//     ground) is given that base here too, and carried on down to it: the deck's underside runs on flat
+//     beneath the model's ground, and the real hills rise into it wherever they are higher than that.
+//   - Cloud lying on the ground everywhere about (fog, or a deck down on the hills all round) has its base
+//     marked 0, "the ground": the renderer draws it down to whatever ground it meets, at full strength.
+// Returns whether any cloud rests on the ground.
+const BASE_REACH = 4;          // columns (3 km each) to look for a deck's base round a column where it touches down
+function groundCloud(vol, aux, terrain) {
+  const at = (k, j, i) => ((k * N + j) * N + i) * 4;
+  const kgOf = new Int16Array(N * N), k0Of = new Int16Array(N * N).fill(-1);
+  const baseOf = new Float32Array(N * N), topOf = new Float32Array(N * N), onGround = new Uint8Array(N * N);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const c = j * N + i, tg = terrain[c];
+    // the lowest level above the model's ground (a level is under it when its top is)
+    const kg = Math.max(0, Math.min(NZ - 1, Math.ceil(tg / DZ - 1)));
+    kgOf[c] = kg;
+    const g = at(kg, j, i);
+    if (kg > 0 && (vol[g + 2] || vol[g + 3])) for (let k = 0; k < kg; k++) { const o = at(k, j, i); vol[o + 2] = vol[g + 2]; vol[o + 3] = vol[g + 3]; }
+    // the lowest cloud in the column (the cover is widened a level up and down on the server: its base tells
+    // where it really starts)
+    for (let k = kg; k < NZ; k++) if (aux[at(k, j, i)] > 15) { k0Of[c] = k; break; }
+    if (k0Of[c] < 0) continue;
+    const o = at(k0Of[c], j, i);
+    baseOf[c] = aux[o + 2] / 255 * ZTOP;
+    topOf[c] = aux[o + 3] / 255 * ZTOP;
+    // (over ground lower than the point the box can't say where cloud at its bottom really ends: over a
+    // shallow valley it is taken to reach the floor, over a deep one not)
+    onGround[c] = baseOf[c] <= Math.max(tg, Math.min(0, tg + 0.6)) + 0.15 ? 1 : 0;
+  }
+  let any = false;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const c = j * N + i;
+    if (!onGround[c]) continue;
+    any = true;
+    // the same cloud's base where it stands clear of the ground nearby
+    let sb = 0, sw = 0;
+    for (let dj = -BASE_REACH; dj <= BASE_REACH; dj++) for (let di = -BASE_REACH; di <= BASE_REACH; di++) {
+      const jj = j + dj, ii = i + di;
+      if (jj < 0 || ii < 0 || jj >= N || ii >= N) continue;
+      const n = jj * N + ii;
+      if (k0Of[n] < 0 || onGround[n] || baseOf[n] >= topOf[c] - 0.05 || topOf[n] <= baseOf[c]) continue;
+      const w = 1 / (1 + di * di + dj * dj);
+      sb += baseOf[n] * w; sw += w;
+    }
+    const ref = sw > 0 ? sb / sw : -1;
+    const deck = ref > 0.12 && ref < terrain[c] + 0.15;
+    const k0 = k0Of[c], src = at(k0, j, i), base = aux[src + 2];
+    // (a deck's base is a real height; "0" is the ground itself)
+    const mark = deck ? Math.max(2, Math.round(ref / ZTOP * 255)) : 0;
+    for (let k = k0; k < NZ; k++) {
+      const o = at(k, j, i);
+      if (Math.abs(aux[o + 2] - base) > 1) break;
+      aux[o + 2] = mark;
+    }
+    // carried on down: to the deck's base, or to the bottom of the box
+    const kLow = deck ? Math.max(0, Math.floor(ref / DZ) - 1) : 0;
+    for (let k = kLow; k < k0; k++) {
+      const o = at(k, j, i);
+      aux[o] = Math.max(aux[o], aux[src]); aux[o + 1] = aux[src + 1]; aux[o + 2] = mark; aux[o + 3] = aux[src + 3];
+      vol[o] = vol[src]; vol[o + 1] = vol[src + 1];
+    }
+  }
+  return any;
+}
+
 function derive(head, vol, aux) {
   const terrain = new Float32Array(N * N);
   for (let i = 0; i < N * N; i++) terrain[i] = (head.terrain[i] || 0) / 1000;
+  // (decoded frames are kept: copies, so the cache's bytes stay as the server sent them)
+  vol = Uint8Array.from(vol); aux = Uint8Array.from(aux);
+  const grounded = groundCloud(vol, aux, terrain);
   const wind = new Float32Array(NZ * 4);
   for (let k = 0; k < NZ; k++) { wind[k * 4] = head.profile.u[k] || 0; wind[k * 4 + 1] = head.profile.v[k] || 0; }
   // anvils: ice cloud aloft with clear air under it; mammatus hang from their base
@@ -126,8 +199,32 @@ function derive(head, vol, aux) {
       if (!left) break;
     }
   }
+  // the underside of the anvil, where there is one: ice cloud aloft with clear air under it (spider lightning
+  // runs along it, just beneath)
+  let anvilBase = 0;
+  {
+    const bases = [];
+    for (let j = 0; j < N; j += 2) for (let i = 0; i < N; i += 2) {
+      const at = (k) => ((k * N + j) * N + i) * 4;
+      let k = NZ - 1;
+      while (k >= 20 && !(aux[at(k)] > 30 && vol[at(k) + 1] >= vol[at(k)])) k--;
+      if (k < 20) continue;
+      let kb = k;
+      while (kb > 16 && aux[at(kb - 1)] > 30) kb--;
+      let clear = 0;
+      for (let q = kb - 1; q >= Math.max(0, kb - 4); q--) if (aux[at(q)] < 10) clear++;
+      if (clear >= 3) bases.push(kb * DZ);
+    }
+    if (bases.length >= 3) { bases.sort((a, b) => a - b); anvilBase = bases[bases.length >> 1]; }
+  }
   // height bands holding anything to draw (the clouds are ray-marched only through these)
-  const occ = head.occ || [];
+  const occ = (head.occ || []).slice();
+  // (what was carried down under the model's ground counts too)
+  for (let k = 0; k < NZ; k++) {
+    let m = 0;
+    for (let i = 0; i < N * N; i++) { const o = (k * N * N + i) * 4; m = Math.max(m, aux[o] / 255, Math.min(1, (wc(vol[o + 2]) + wc(vol[o + 3])) * 40)); }
+    occ[k] = Math.max(occ[k] || 0, m);
+  }
   const levels = [];
   for (let k = 0; k < NZ; k++) if ((occ[k] || 0) > 0.008) levels.push(k);
   const bands = [];
@@ -141,11 +238,16 @@ function derive(head, vol, aux) {
     for (let i = 0; i < N * N; i++) if (anvil[i * 2] > 0) lowest = Math.min(lowest, anvil[i * 2] * ZTOP);
     if (lowest < 99) bands.push([lowest - 1.7, lowest + 0.3]);
   }
+  // A band that starts at the bottom of the box holds cloud or rain that reaches the ground: it goes on down
+  // (the real ground can be lower than the point's model ground, a valley below the point).
+  if (bands.length && bands[0][0] <= DZ + 1e-6) bands[0][0] = -GROUND_DEPTH;
   // which levels hold anything, widened by the three levels the renderer's warp can reach
   const filled = new Uint8Array(NZ);
   for (const k of levels) for (let q = Math.max(0, k - 3); q <= Math.min(NZ - 1, k + 3); q++) filled[q] = 1;
-  return { head, vol, aux, terrain, wind, anvil, bands: mergeBands(bands), filled, overhead: overhead(vol, aux) };
+  return { head, vol, aux, terrain, wind, anvil, anvilBase, bands: mergeBands(bands), filled, grounded, overhead: overhead(vol, aux) };
 }
+// how far below the point's ground the lowest band may reach
+export const GROUND_DEPTH = 3;
 
 // How much daylight the cloud over the point lets down to the ground: what an eye standing there adapts to.
 // Worked out with the renderer's own optics down the columns within about 10 km of the point.
@@ -231,7 +333,7 @@ export function flow(fa, fb, bands, guess = []) {
 }
 
 export function mergeBands(list) {
-  const b = list.map((x) => [Math.max(0, x[0]), Math.min(ZTOP, x[1])]).filter((x) => x[1] > x[0]).sort((a, c) => a[0] - c[0]);
+  const b = list.map((x) => [Math.max(x[0] < 0 ? -GROUND_DEPTH : 0, x[0]), Math.min(ZTOP, x[1])]).filter((x) => x[1] > x[0]).sort((a, c) => a[0] - c[0]);
   const out = [];
   for (const x of b) {
     if (out.length && x[0] <= out[out.length - 1][1] + 0.05) out[out.length - 1][1] = Math.max(out[out.length - 1][1], x[1]);
