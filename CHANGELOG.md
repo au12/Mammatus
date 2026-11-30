@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.0 — 2026-11-30
+
+### New
+- **The Sky view's timeline slides to any minute.** With the Sky view open, dragging the timeline no
+  longer snaps to the model's hours: it stops on whatever minute you let go at, and the sky follows,
+  the clouds blended between the hours either side and the sun and moon placed for that exact moment,
+  so you can pin down the last light on a cloud deck at 5:19. The time readout shows the minutes
+  ("Hour 6 +19m"), Shift+Left/Right nudges it 5 minutes, and the plain arrow keys go to the next or
+  previous whole hour. While you drag, the sky keeps up with the finger instead of easing in over
+  two thirds of a second. Playing starts from the nearest hour; the map under the sky, and the timeline
+  once the Sky view closes, stay on the model's own steps.
+
+### Fixes
+- Arrow keys pressed with the timeline focused moved it two steps instead of one.
+
 ## 1.4.1 — 2026-11-30
 
 ### Fixes

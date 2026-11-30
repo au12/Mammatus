@@ -48,7 +48,9 @@ family can use it from anywhere.
   then RRFS, then GFS; Open-Meteo profiles marked *Estimated* only for ECMWF or outages). Clouds condense
   in when it opens, drift with the model's winds at 4× real time and billow as they go: bright where the
   sun strikes them, grey underneath, silver-edged against the light, fire-coloured at sunset. Play the
-  timeline and the clouds travel across the sky from one model hour to the next while the sun moves on.
+  timeline and the clouds travel across the sky from one model hour to the next while the sun moves on,
+  or drag it to any minute between the hours (Shift+arrow keys nudge it 5 minutes) to catch the light
+  exactly as the sun goes down.
   The ground is the real ground: surveyed terrain for 250 km around the point, so the cut shows the true
   profile of the land, the ranges behind it stand in layers of haze, ridges poke through a low deck, and
   from the ground the skyline is the one outside your window.

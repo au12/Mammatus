@@ -1,4 +1,5 @@
 // Timeline: play/pause, time-proportional track with days, night shading, buffered frames, "now".
+// With the Sky view open it slides freely to any minute instead of snapping to the steps.
 import { h, $, clamp } from "../util.js";
 import { icon } from "./icons.js";
 import { when, dayKey, dayLabel, weekday, solarElevation, rel } from "../time.js";
@@ -30,8 +31,10 @@ export class Timeline {
     this.play.addEventListener("click", () => app.togglePlay());
     this.bindDrag();
     this.track.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowRight") { app.stepBy(1); e.preventDefault(); }
-      else if (e.key === "ArrowLeft") { app.stepBy(-1); e.preventDefault(); }
+      // (handled here, not again by the app's own arrow keys)
+      const fine = e.shiftKey && this.free();
+      if (e.key === "ArrowRight") { fine ? app.nudgeTime(5) : app.stepBy(1); e.preventDefault(); e.stopPropagation(); }
+      else if (e.key === "ArrowLeft") { fine ? app.nudgeTime(-5) : app.stepBy(-1); e.preventDefault(); e.stopPropagation(); }
       else if (e.key === "Home") app.showIndex(0);
       else if (e.key === "End") app.showIndex(this.steps.length - 1);
     });
@@ -40,6 +43,8 @@ export class Timeline {
   }
 
   frameMs() { return this.speeds[this.speed][1]; }
+  // free to sit between steps: only for the Sky view, whose clouds and light are made for any minute
+  free() { return !!this.app.sky?.isOpen && !this.app.sky.leaving; }
   renderSpeed() { this.speedBtn.textContent = this.speeds[this.speed][0]; }
 
   setPlaying(on, buffering = false) {
@@ -131,15 +136,22 @@ export class Timeline {
 
   setIndex(i, step) {
     if (!step) return;
-    this.thumb.style.left = `${this.pos(step.time) * 100}%`;
-    this.whenEl.textContent = when(step.time);
+    const ft = this.app.freeTime;
+    const t = ft != null ? new Date(ft) : step.time;
+    this.thumb.style.left = `${this.pos(t) * 100}%`;
+    this.whenEl.textContent = when(t);
     const src = this.app.state.source;
     const parts = [];
-    if (src?.type === "model") parts.push(`Hour ${step.fhr}`);
-    parts.push(rel(step.time));
+    if (src?.type === "model") {
+      // between hours: the forecast hour and minutes past it
+      const fh = step.fhr + (t - step.time) / 3600000;
+      const hr = Math.floor(fh + 1e-6), mn = Math.round((fh - hr) * 60);
+      parts.push(ft != null && mn > 0 && mn < 60 ? `Hour ${hr} +${mn}m` : `Hour ${Math.round(fh)}`);
+    }
+    parts.push(rel(t));
     this.subEl.textContent = parts.join(" · ");
     this.track.setAttribute("aria-valuenow", String(i));
-    this.track.setAttribute("aria-valuetext", when(step.time));
+    this.track.setAttribute("aria-valuetext", when(t));
   }
 
   renderLoaded() {
@@ -162,12 +174,17 @@ export class Timeline {
     box.replaceChildren(...frag);
   }
 
-  indexAt(x) {
+  timeAt(x) {
     const r = this.track.getBoundingClientRect();
     const f = clamp((x - r.left) / r.width, 0, 1);
     const s = this.steps;
+    return s.length ? s[0].time.getTime() + f * (s[s.length - 1].time - s[0].time) : 0;
+  }
+
+  indexAt(x) {
+    const s = this.steps;
     if (!s.length) return 0;
-    const t = s[0].time.getTime() + f * (s[s.length - 1].time - s[0].time);
+    const t = this.timeAt(x);
     let best = 0, bd = Infinity;
     s.forEach((st, i) => { const d = Math.abs(st.time - t); if (d < bd) { bd = d; best = i; } });
     return best;
@@ -176,18 +193,25 @@ export class Timeline {
   bindDrag() {
     let dragging = false, last = -1;
     const move = (e) => {
+      if (this.free()) {
+        // any minute, for the light just so
+        const m = Math.round(this.timeAt(e.clientX) / 60000);
+        if (m !== last) { last = m; this.app.scrubTo(m * 60000); }
+        return;
+      }
       const i = this.indexAt(e.clientX);
       if (i !== last) { last = i; this.app.showIndex(i, { scrub: true }); }
     };
     this.track.addEventListener("pointerdown", (e) => {
       dragging = true; last = -1;
+      this.dragging = true;
       this.track.setPointerCapture(e.pointerId);
       this.track.classList.add("drag");
       this.app.stopPlay();
       move(e);
     });
     this.track.addEventListener("pointermove", (e) => { if (dragging) move(e); });
-    const end = () => { if (!dragging) return; dragging = false; this.track.classList.remove("drag"); this.app.layers.prefetch(); };
+    const end = () => { if (!dragging) return; dragging = false; this.dragging = false; this.track.classList.remove("drag"); this.app.layers.prefetch(); };
     this.track.addEventListener("pointerup", end);
     this.track.addEventListener("pointercancel", end);
   }

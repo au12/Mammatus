@@ -1,5 +1,5 @@
 // Sky view: the atmosphere above a point in 3D. Opened from the point card ("Sky"), the S key or a
-// #sky= link; the map's timeline keeps driving the time.
+// #sky= link; the map's timeline keeps driving the time, and can be dragged to any minute between its steps.
 //
 // The camera swoops from the map's top-down view into a side view at true scale: the ground at the bottom,
 // 52,000 ft at the top, the altitude ruler exact on the point's vertical plane. Pinching out pulls back and
@@ -172,6 +172,8 @@ export class SkyView {
     this.disableTilt();
     for (const w of this.waiters) { clearTimeout(w.timer); w.resolve(); }      // (the timeline's play loop may be waiting on this sky)
     this.waiters = [];
+    // the map only has its steps: the timeline goes back to the nearest one
+    if (app.freeTime != null) { app.freeTime = null; app.timeline.setIndex(app.layers.index, app.layers.step()); }
     if (!fromHistory && history.state?.sky) history.back();
     window.removeEventListener("popstate", this._onPop);
     window.removeEventListener("resize", this._onResize);
@@ -290,6 +292,7 @@ export class SkyView {
   // ---------------------------------------------------------------- time and data
   currentTime() {
     if (this.amb) return Date.now() / 1000;
+    if (this.app.freeTime != null) return this.app.freeTime / 1000;
     const st = this.app.layers.step();
     return (st?.time || new Date()).getTime() / 1000;
   }
@@ -303,7 +306,7 @@ export class SkyView {
     const dur = this.morphMs();
     if (this.tDisp == null || Math.abs(t - this.tDisp) > 6.5 * 3600 || reducedMotion()) { this.tDisp = t; this.tAnim = null; }
     else if (t !== this.t) this.tAnim = { from: this.tDisp, to: t, t0: now, dur };
-    this.t = t;
+    if (t !== this.t) { this.t = t; this.renderTitle(); }
     const pl = plan(this.app, t, this.p.lat, this.p.lon, { source: this.source, blocked: this.blocked });
     this.plan = pl;
     const [ida, idb] = frameIds(pl, this.p.lat, this.p.lon);
@@ -337,8 +340,13 @@ export class SkyView {
     this.kick();
   }
 
-  // how long a change of hour takes on screen: the timeline's own pace while it plays
-  morphMs() { return reducedMotion() ? 1 : (this.app.playing ? clamp(this.app.frameMs(), 120, 1500) : 650); }
+  // how long a change of hour takes on screen: the timeline's own pace while it plays, and quick enough to keep
+  // up with a finger dragging it (each move only goes a minute or two, so the sky still glides)
+  morphMs() {
+    if (reducedMotion()) return 1;
+    if (this.app.playing) return clamp(this.app.frameMs(), 120, 1500);
+    return this.app.timeline?.dragging ? 140 : 650;
+  }
 
   // the hours either side of this one (further ahead while the timeline plays), fetched before they are asked for
   prefetch() {

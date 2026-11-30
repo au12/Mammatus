@@ -1,5 +1,5 @@
 // Mammatus app bootstrap and glue.
-import { h, $, isMobile, isTouch, debounce, throttle, hashParams, setHash, haversineKm, fmtLatLon, onOutside } from "./util.js";
+import { h, $, clamp, isMobile, isTouch, debounce, throttle, hashParams, setHash, haversineKm, fmtLatLon, onOutside } from "./util.js";
 import * as API from "./api.js";
 import { Renderer } from "./engine/renderer.js";
 import { Controls } from "./engine/controls.js";
@@ -39,6 +39,7 @@ class App {
     this.runs = {};
     this.cities = [];
     this.playing = false;
+    this.freeTime = null;     // ms: the Sky view's timeline between steps (see scrubTo)
     this.unread = 0;
   }
 
@@ -325,7 +326,11 @@ class App {
 
   bindLayers() {
     const L = this.layers;
-    L.addEventListener("steps", (e) => this.timeline.setSteps(e.detail));
+    L.addEventListener("steps", (e) => {
+      const s = e.detail;
+      if (this.freeTime != null && (!s.length || this.freeTime < s[0].time || this.freeTime > s[s.length - 1].time)) this.freeTime = null;
+      this.timeline.setSteps(s);
+    });
     L.addEventListener("index", (e) => {
       this.timeline.setIndex(e.detail.index, e.detail.step);
       this.updateHash();
@@ -349,14 +354,43 @@ class App {
     });
   }
 
-  showIndex(i, { scrub = false } = {}) {
+  showIndex(i, { scrub = false, free = false } = {}) {
     if (!scrub) this.stopPlay();
+    if (!free) this.freeTime = null;
     this.layers.show(i, { crossfade: !scrub });
   }
 
+  // With the Sky view open the timeline isn't held to the model's hours: it can sit on any minute, and the
+  // sky (clouds blended between the hours either side, the sun and moon exactly placed) follows. The map
+  // keeps showing the nearest hour.
+  scrubTo(ms) {
+    const s = this.layers.steps;
+    if (!s.length) return;
+    const t = clamp(Math.round(ms / 60000) * 60000, s[0].time.getTime(), s[s.length - 1].time.getTime());
+    let best = 0, bd = Infinity;
+    s.forEach((st, i) => { const d = Math.abs(st.time - t); if (d < bd) { bd = d; best = i; } });
+    // landing on a step is just that step
+    this.freeTime = Math.abs(s[best].time - t) < 30000 ? null : t;
+    if (best !== this.layers.index) { this.showIndex(best, { scrub: true, free: true }); return; }
+    this.timeline.setIndex(best, s[best]);
+    this.sky?.onTime?.();
+    this.updateHash();
+  }
+
+  // the time the timeline is at: a step's, or the minute between steps it was dragged to
+  timelineTime() { return this.freeTime ?? this.layers.step()?.time?.getTime() ?? Date.now(); }
+
+  nudgeTime(min) { this.stopPlay(); this.scrubTo(this.timelineTime() + min * 60000); }
+
   stepBy(d) {
-    const n = this.layers.steps.length;
+    const s = this.layers.steps, n = s.length;
     if (!n) return;
+    // from between two steps, the step on that side
+    if (this.freeTime != null) {
+      const t = this.freeTime;
+      const i = d > 0 ? s.findIndex((st) => st.time > t) : s.findLastIndex((st) => st.time < t);
+      if (i >= 0) { this.showIndex(i); return; }
+    }
     this.showIndex((this.layers.index + d + n) % n);
   }
 
@@ -375,6 +409,8 @@ class App {
   startPlay() {
     if (this.layers.steps.length < 2) return;
     this.playing = true;
+    // from between two steps, playing starts at the nearest one
+    if (this.freeTime != null) { this.freeTime = null; this.timeline.setIndex(this.layers.index, this.layers.step()); this.sky?.onTime?.(); }
     this.renderer.poke();
     this.timeline.setPlaying(true);
     this.layers.prefetch();
@@ -791,8 +827,8 @@ class App {
       if (this.sky?.key(e)) { e.preventDefault(); return; }
       const k = e.key;
       if (k === " ") { e.preventDefault(); this.togglePlay(); }
-      else if (k === "ArrowRight") { e.preventDefault(); this.stepBy(1); }
-      else if (k === "ArrowLeft") { e.preventDefault(); this.stepBy(-1); }
+      else if (k === "ArrowRight") { e.preventDefault(); e.shiftKey && this.sky?.isOpen ? this.nudgeTime(5) : this.stepBy(1); }
+      else if (k === "ArrowLeft") { e.preventDefault(); e.shiftKey && this.sky?.isOpen ? this.nudgeTime(-5) : this.stepBy(-1); }
       else if (k === "/") { e.preventDefault(); this.search.open(); }
       else if (k === "l" || k === "L") this.picker.toggle();
       else if (k === "g" || k === "G") this.cycleMode();
