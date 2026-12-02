@@ -2,6 +2,7 @@
 import { h, $, clamp, isMobile, isTouch, debounce, throttle, hashParams, setHash, haversineKm, fmtLatLon, onOutside } from "./util.js";
 import * as API from "./api.js";
 import { Renderer } from "./engine/renderer.js";
+import { BASEMAPS } from "./engine/tiles.js";
 import { Controls } from "./engine/controls.js";
 import { decodeBoundaries, decodeStars } from "./data/basemap.js";
 import { loadImage } from "./engine/gl.js";
@@ -24,6 +25,13 @@ import { Fronts } from "./fronts.js";
 import * as pwa from "./pwa.js";
 import { sanitizePrefs } from "./prefs.js";
 import { LazySky } from "./sky/lazy.js";
+
+const BASEMAP_CHOICES = [
+  ["esri", "Satellite", BASEMAPS.esri.note],
+  ["s2", "Sentinel-2", BASEMAPS.s2.note],
+  ["classic", "Classic", "NASA Blue Marble globe; a plain map when zoomed in"],
+  ["dark", "Dark", "Plain dark map everywhere: data stands out most"],
+];
 
 const splashMsg = (t) => { const m = $("#splash .msg"); if (m) m.textContent = t; };
 const VIEW_KEY = "mm.view";
@@ -52,6 +60,7 @@ class App {
     this.renderer = new Renderer(canvas, { lowPower });
     const r = this.renderer;
     const cam = r.camera;
+    this.applyBasemap(this.basemapId());
     this.restoreView();
     splashMsg("Loading the planet…");
     const assetsP = Promise.all([
@@ -252,15 +261,24 @@ class App {
           this.setMode(m);
           if (this.mobile()) { menu.classList.remove("open"); this._offMenu?.(); } else render();
         } }, l)));
+      const cur = this.basemapId();
+      const bmSeg = h("div", { class: "seg", style: { width: "100%" }, role: "radiogroup", "aria-label": "Base map" }, ...BASEMAP_CHOICES.map(([id, l, tip]) =>
+        h("button", { class: cur === id ? "sel" : "", style: { flex: 1 }, title: tip, role: "radio", "aria-checked": String(cur === id), onclick: () => {
+          if (this.basemapId() === id) return;
+          this.savePref("basemap", id);
+          this.applyBasemap(id);
+          render();
+        } }, l)));
       menu.replaceChildren(h("div", { style: { padding: "6px 6px 4px" } }, modeSeg),
+        h("div", { class: "lsub" }, "Base map"),
+        h("div", { style: { padding: "0 6px 6px" } }, bmSeg),
         row("alert", "Weather alerts", "NWS warnings and advisories", "alerts", true, (v) => this.alerts.setEnabled(v)),
         row("bolt", "Lightning", "Live GOES satellite strikes; follows radar loops", "lightning", false, (v) => this.setLightning(v)),
         row("front", "Fronts", "WPC analysis and 48-hour forecast fronts", "fronts", false, (v) => this.setFronts(v)),
         row("cloud", "Live clouds", "Latest satellite clouds on the globe", "liveClouds", true, (v) => (v ? this.loadLiveClouds() : this.clearLiveClouds())),
         row("wind", "Wind animation", "Flowing particles on wind layers", "particles", true, () => this.layers.show(this.layers.index, { crossfade: false })),
         row("pin", "Place labels", "Cities and towns", "cities", true, (v) => this.overlay.setShowCities(v)),
-        row("map", "County lines", "When zoomed in", "counties", true, (v) => r.setLineStyle("base:counties", { visible: v })),
-        row("globe", "Realistic earth", "Satellite imagery, night lights, atmosphere", "realistic", true, (v) => { r.look.realism = v ? 1 : 0; r.look.styled = v ? 0 : 1; r.requestRender(); }));
+        row("map", "County lines", "When zoomed in", "counties", true, (v) => r.setLineStyle("base:counties", { visible: v })));
       if (pwa.canInstall() && !pwa.isStandalone()) menu.append(h("button", { class: "lrow", onclick: () => pwa.install() }, h("span", { html: icon("download", 18) }), h("span", { class: "tt" }, h("b", {}, "Install app"), h("small", {}, "Full screen, faster start, notifications"))));
     };
     btn.addEventListener("click", () => {
@@ -276,8 +294,30 @@ class App {
       } else this._offMenu?.();
       menu.classList.toggle("open", open);
     });
-    if (this.prefs.realistic === false) { r.look.realism = 0; r.look.styled = 1; }
     if (this.prefs.cities === false) this.overlay.setShowCities(false);
+  }
+
+  // Saved choice, else the old "Realistic earth" switch: off meant the dark map.
+  basemapId() {
+    const b = this.prefs.basemap;
+    if (b && (b in BASEMAPS || b === "classic" || b === "dark")) return b;
+    return this.prefs.realistic === false ? "dark" : "esri";
+  }
+
+  // esri / s2: streamed satellite imagery all the way in. classic: Blue Marble that turns into the
+  // plain styled map when zoomed in. dark: the styled map everywhere.
+  applyBasemap(id) {
+    const r = this.renderer, cam = r.camera;
+    const tiles = id in BASEMAPS ? id : null;
+    r.setBasemap(tiles);
+    r.look.realism = id === "dark" ? 0 : 1;
+    r.look.styled = id === "dark" ? 1 : 0;
+    r.look.styleZoom = id === "classic";
+    cam.maxZoom = tiles ? BASEMAPS[tiles].maxZoom : 12.5;
+    if (cam.zoom > cam.maxZoom) { cam.zoom = cam.maxZoom; cam.anim = null; cam.changed(); }
+    r.surfaceVersion++;
+    r.requestRender();
+    if (this.attrib) this.updateAttribution();
   }
 
   renderModeBtn() {
@@ -681,13 +721,13 @@ class App {
   // ------------------------------------------------------------------ live clouds
   async loadLiveClouds() {
     const now = Date.now();
-    if (this._clouds && now - this._clouds.at < 30 * 60000) { if (this.state.source?.type !== "sat") { this.renderer.setClouds(this._clouds.img); this.renderer.look.clouds = 0.85; } return; }
+    if (this._clouds && now - this._clouds.at < 30 * 60000) { if (this.state.source?.type !== "sat") { this.renderer.setClouds(this._clouds.img); this.renderer.look.clouds = 0.85; this.renderer.look.cloudZoomFade = true; } return; }
     try {
       const { times } = await API.get("/sat/globalir/times?count=1", { quiet: true });
       const stamp = times[times.length - 1];
       const img = await loadImage(`/api/sat/globalir/${stamp}.webp?v=2`);
       this._clouds = { img, at: now };
-      if (this.state.source?.type !== "sat" && this.prefs.liveClouds !== false) { this.renderer.setClouds(img); this.renderer.look.clouds = 0.85; this.renderer.requestRender(); }
+      if (this.state.source?.type !== "sat" && this.prefs.liveClouds !== false) { this.renderer.setClouds(img); this.renderer.look.clouds = 0.85; this.renderer.look.cloudZoomFade = true; this.renderer.requestRender(); }
     } catch { /* clouds are decoration */ }
     clearTimeout(this._cloudTimer);
     this._cloudTimer = setTimeout(() => { if (this.prefs.liveClouds !== false && !document.hidden) this.loadLiveClouds(); }, 31 * 60000);
@@ -844,6 +884,8 @@ class App {
     if (this.prefs.liveClouds !== false && s?.type !== "sat") t += " · Clouds: SSEC RealEarth";
     if (this.lightning?.enabled) t += " · Lightning: NOAA GOES GLM";
     if (this.fronts?.enabled) t += " · Fronts: NOAA WPC";
+    const bm = this.renderer.tiles.source;
+    if (bm) t = t ? `${t} · ${bm.attribution}` : bm.attribution;
     this.attrib.textContent = t;
   }
 

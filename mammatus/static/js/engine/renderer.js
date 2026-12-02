@@ -4,6 +4,7 @@ import { buffer, compile, dataTexture, imageTexture, loadImage, texture } from "
 import { Camera } from "./camera.js";
 import { Labels } from "./labels.js";
 import { FrontLayer } from "./fronts.js";
+import { TileLayer } from "./tiles.js";
 import * as S from "./shaders.js";
 import { onBattery, onPowerChange } from "../power.js";
 
@@ -69,6 +70,12 @@ export class Renderer extends EventTarget {
     this._observe();
     this.labels = new Labels(this);
     this.frontLayer = new FrontLayer(this);
+    this.tiles = new TileLayer(this, { slots: this.lowPower ? 144 : 224, concurrency: this.lowPower ? 6 : 8 });
+  }
+
+  // Base map imagery: "esri" | "s2" streams satellite tiles; null keeps the built-in Blue Marble only.
+  setBasemap(id) {
+    this.tiles.setSource(id);
   }
 
   applyPower() {
@@ -358,6 +365,7 @@ export class Renderer extends EventTarget {
       this._drawBase(common, U, t);
     }
     if (this.particles?.enabled && this.particles.fade > 0 && this.particles.tex) this._drawParticles(common, now, animParticles);
+    if (this.tiles.enabled) this.tiles.update(cam, U.d);
     const zoom = cam.zoom;
     this._linesSorted ||= [...this.lines.values()].sort((a, b) => (a.z ?? 0) - (b.z ?? 0));
     const lines = this._linesSorted.filter((l) => l.visible !== false && zoom >= (l.minZoom ?? -9) && zoom < (l.maxZoom ?? 99));
@@ -571,7 +579,10 @@ export class Renderer extends EventTarget {
     const defs = [];
     if (t >= 0.999) defs.push("FLAT"); else if (t > 0.001) defs.push("MESH");
     if (f) defs.push("FIELD_ON");
-    if (this.tex.clouds && this.look.clouds > 0.01) defs.push("CLOUDS");
+    const clouds = this.look.clouds * this._cloudZoomFade();
+    if (this.tex.clouds && clouds > 0.01) defs.push("CLOUDS");
+    const tl = this.tiles;
+    if (tl.enabled && tl.atlas) defs.push("TILES");
     const p = this.prog("surface", S.SURFACE_VS, S.SURFACE_FS, defs);
     gl.useProgram(p.prog);
     common(p);
@@ -579,7 +590,7 @@ export class Renderer extends EventTarget {
     gl.uniform3fv(u.u_sun, this.timeInfo.sun);
     const zoomStyle = this.look.styleZoom ? smooth(4.6, 7.2, this.camera.zoom) : 0;
     const styled = Math.max(this.look.styled, zoomStyle);
-    gl.uniform4f(u.u_look, this.look.dim, styled, this.look.clouds, this.look.realism * (1 - t));
+    gl.uniform4f(u.u_look, this.look.dim, styled, clouds, this.look.realism * (1 - t));
     gl.uniform3fv(u.u_land, this.landColor);
     gl.uniform3fv(u.u_water, this.waterColor);
     let unit = 0;
@@ -593,6 +604,12 @@ export class Renderer extends EventTarget {
     bind("u_night", this.tex.night);
     bind("u_terrain", this.tex.terrain);
     bind("u_clouds", this.tex.clouds || this.tex.empty);
+    if (defs.includes("TILES")) {
+      bind("u_ptab", tl.ptab);
+      bind("u_atlas", tl.atlas, gl.TEXTURE_2D_ARRAY);
+      gl.uniform4fv(u.u_tcen, t >= 0.999 ? tl.center(this.camera) : [0, 0, 0, 0]);
+      gl.uniform4f(u.u_tile, tl.texelPx, tl.source.maxZ, smooth(4.2, 6.4, this.camera.zoom), 0);
+    }
     if (f) {
       const zeroTex = f.kind === 1 ? this.tex.zero2 : this.tex.zero;
       bind("u_data0", f.tex0 || zeroTex);
@@ -620,6 +637,13 @@ export class Renderer extends EventTarget {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
     gl.disableVertexAttribArray(p.attribs.a_pos);
+  }
+
+  // Live clouds are a coarse global image: over street-level imagery they only blur it, so they fade
+  // out as the view zooms in (a satellite layer the user picked stays).
+  _cloudZoomFade() {
+    if (!this.look.cloudZoomFade || !this.tiles.enabled) return 1;
+    return 1 - smooth(5.2, 7.2, this.camera.zoom);
   }
 
   _drawFills(common) {

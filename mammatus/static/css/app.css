@@ -352,6 +352,8 @@ table.t td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-al
 .layersmenu .lrow .tt { flex: 1; }
 .layersmenu .lrow b { font-weight: 560; display: block; font-size: 13px; }
 .layersmenu .lrow small { color: var(--text-3); font-size: 11px; }
+.layersmenu .lsub { padding: 6px 10px 5px; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--text-3); }
+.layersmenu .seg button { padding: 0 6px; }
 /* credits sit in the corner beside the timeline and wrap upward rather than run under it */
 .attrib { position: fixed; right: calc(12px + var(--safe-r)); bottom: calc(4px + var(--safe-b)); font-size: 10px; line-height: 1.35; color: rgba(255,255,255,.4); z-index: 3; pointer-events: none; text-shadow: 0 1px 2px #000; max-width: 50vw; text-align: right; transition: opacity .3s; }
 @media (min-width: 1400px) { .attrib { max-width: calc(50vw - 474px); } }

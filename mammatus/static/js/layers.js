@@ -252,6 +252,7 @@ export class Layers extends EventTarget {
       if (gen !== this.gen) return;
       this.r.setClouds(img);
       this.r.look.clouds = src.product === "globalvis" ? 1 : 1.7;
+      this.r.look.cloudZoomFade = false;
       this.r.look.dim = 1;
       this.emit("frame", { step });
       // prefetch neighbors as images (browser cache)

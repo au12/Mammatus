@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.6.0 — 2026-12-02
+
+A real satellite base map: sharp aerial and satellite imagery from the whole globe down to street level.
+
+### Changes
+- **Satellite base map.** The map now sits on Esri World Imagery, the same kind of high-resolution aerial
+  and satellite photography as a maps app's satellite view, from the globe down to individual buildings
+  (zoom now goes three and a half steps further in, to about 1 m per pixel). It comes straight from Esri's free public
+  tile service: no API key, no account, nothing proxied through your server.
+- **Pick a base map** at the top of the layers menu: **Satellite** (Esri, the default), **Sentinel-2** (EOX's
+  cloud-free 2024 mosaic: seamless, even colour, 10 m), **Classic** (the NASA Blue Marble globe that turns
+  into the plain map when zoomed in, as before) or **Dark** (the plain map everywhere; what "Realistic
+  earth" off used to be, and that setting carries over).
+- On the satellite base maps the globe keeps its night side and city lights; zoomed in to a region the
+  imagery is evenly lit, like a map, and the coarse live-cloud layer fades out so it doesn't blur the
+  photos (a satellite layer you pick still shows).
+
+### Built for battery
+- The imagery adds no draw calls and no work while the map is still. The surface shader finds each pixel's
+  tile through a small page table in one pass, at the detail the screen can show (a little under the
+  pixel ratio on high-DPI screens). Tiles are planned only after the view moves, fetched in priority
+  order (a coarse tile first, then the centre of the screen outward), tiles the view has left are
+  cancelled, decoding happens off the main thread, and the browser's cache keeps them for next time.
+  Phones keep a smaller tile cache on the GPU. Switching to Classic or Dark frees it entirely.
+
 ## 1.5.1 — 2026-12-02
 
 A new layer picker, a phone layout whose pieces no longer run into each other, and controls sized for fingers.

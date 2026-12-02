@@ -54,9 +54,13 @@ mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/octet-stream", ".bin")
 
+# Base map imagery tiles come straight from free, keyless public tile services (no proxying through
+# this server: faster for remote users and nothing to cache here). See static/js/engine/tiles.js.
+TILE_HOSTS = "https://server.arcgisonline.com https://tiles.maps.eox.at"
 CSP = (
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-    "connect-src 'self'; worker-src 'self' blob:; font-src 'self'; manifest-src 'self'; object-src 'none'; "
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    f"img-src 'self' data: blob: {TILE_HOSTS}; "
+    f"connect-src 'self' {TILE_HOSTS}; worker-src 'self' blob:; font-src 'self'; manifest-src 'self'; object-src 'none'; "
     "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 SECURITY_HEADERS = [

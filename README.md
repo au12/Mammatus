@@ -30,6 +30,11 @@ family can use it from anywhere.
   updraft helicity, PWAT, 500 mb vorticity & heights, 850 mb temps, 250 mb jet, 700 mb RH, thickness.
 - **Globe ↔ map.** A WebGL2 engine draws the data with per-pixel projection (no tile seams), cross-fades
   between hours, decodes frames off the main thread and draws contours and labels without blocking.
+- **Satellite base map, street-level sharp.** Esri World Imagery (the same kind of aerial and satellite
+  photos as a maps app's satellite view) or EOX's cloud-free Sentinel-2 mosaic, streamed as tiles straight
+  from those free services, no API key. The globe keeps its day/night side; zoomed in, the imagery is lit
+  like a map. Only the tiles in view are fetched, nothing runs while the map is still, and Classic (Blue
+  Marble) and Dark base maps are a tap away in the layers menu.
 - **Live radar & satellite.** MRMS composite reflectivity every few minutes; global IR / visible / water
   vapor mosaics that also appear as live clouds on the globe.
 - **Lightning.** Every flash seen by the GOES-East and GOES-West Geostationary Lightning Mappers, about a
@@ -264,6 +269,9 @@ contains 3DEP, SRTM and GMTED2010 content courtesy of the U.S. Geological Survey
 of NOAA, and national elevation data from Austria, Australia, Canada, Europe (EU-DEM), Mexico, New Zealand,
 Norway and the UK ([full attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md)).
 Basemap: Natural Earth, US Census via us-atlas. Earth imagery: NASA Blue Marble & Black Marble.
+Satellite base map: Esri World Imagery (Esri, Maxar, Earthstar Geographics, and the GIS User Community).
+Sentinel-2 base map: [Sentinel-2 cloudless 2024](https://s2maps.eu) by EOX IT Services GmbH (contains
+modified Copernicus Sentinel data 2024).
 Stars: Yale Bright Star Catalog. QR codes: qrcode-generator (MIT).
 
 ## License

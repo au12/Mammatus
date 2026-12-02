@@ -38,6 +38,7 @@ const SCHEMA = {
   units,
   tz: timeZone,
   mode: oneOf("globe", "auto", "map"),
+  basemap: oneOf("esri", "s2", "classic", "dark"),
   opacity: (v) => (typeof v === "number" && v >= 0.2 && v <= 1 ? v : undefined),
   speed: (v) => (Number.isInteger(v) && v >= 0 && v <= 3 ? v : undefined),
   lastSource: source,

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import sys
 import time
 import traceback
@@ -42,7 +43,7 @@ INVARIANTS = r"""
   if (!app || !app.renderer) return ["app not booted"];
   const cam = app.renderer.camera;
   for (const k of ["lon", "lat", "zoom", "t"]) if (!Number.isFinite(cam[k])) out.push(`camera.${k} = ${cam[k]}`);
-  if (cam.zoom < 0.4 || cam.zoom > 13) out.push(`zoom out of range ${cam.zoom}`);
+  if (cam.zoom < 0.4 || cam.zoom > cam.maxZoom + 0.5) out.push(`zoom out of range ${cam.zoom}`);
   if (Math.abs(cam.lat) > 89.5) out.push(`lat out of range ${cam.lat}`);
   if (app.renderer.lost) out.push("WebGL context lost");
   const sky = app.sky;
@@ -146,7 +147,7 @@ class Fuzzer:
     # ---- touch through CDP
     def touch(self, kind, pts):
         self.cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [
-            {"x": x, "y": y, "id": i, "radiusX": 3, "radiusY": 3, "force": 1} for i, (x, y) in pts]})
+            {"x": x, "y": y, "id": i, "radiusX": 3, "radiusY": 3, "force": 1} for i, (x, y) in enumerate(pts)]})
 
     def gesture(self, frames):
         self.page.evaluate("window.__touching = true")
@@ -438,6 +439,9 @@ def run_one(pw, seed: int, mobile: bool, steps: int, report: list) -> None:
         COOKIES[:] = ctx.cookies()
     prefs = rand_prefs(rng)
     ctx.request.patch(f"{BASE}/api/auth/me", data=json.dumps({"prefs": prefs}), headers=H)
+    # base map tiles come from public hosts the fuzzer can't (and shouldn't) reach: answer "no imagery"
+    ctx.route(re.compile(r"https://(server\.arcgisonline\.com|tiles\.maps\.eox\.at)/.*"),
+              lambda route: route.fulfill(status=404, body="", headers={"access-control-allow-origin": "*"}))
     page = ctx.new_page()
     errors = []
     page.on("pageerror", lambda e: errors.append(f"pageerror: {e} @ {(getattr(e, 'stack', '') or '').splitlines()[1:3]}"))

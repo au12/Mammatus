@@ -263,6 +263,44 @@ uniform vec3 u_water;      // stylized water color
 
 vec3 toLinear(vec3 c) { return c * c; }
 
+#ifdef TILES
+// Streamed satellite imagery (engine/tiles.js). The page table holds, per level, a 32x32 window that
+// wraps around the world: cell (x & 31, y & 31) names the atlas layer holding tile (x, y) if it is
+// loaded. Each pixel asks for the level whose texels match its footprint and walks up to coarser
+// levels until it finds a loaded tile.
+uniform highp usampler2D u_ptab;
+uniform mediump sampler2DArray u_atlas;
+uniform vec4 u_tcen;   // view centre in level-20 tile units: integer x, y; fraction x, y (FLAT only)
+uniform vec4 u_tile;   // device px per texel, finest level, flat-light amount, -
+vec4 tileColor(vec2 d) {
+  // d: mercator offset (0..1 per world) from u_tcen; continuous across the screen
+  float g = max(length(dFdx(d)), length(dFdy(d)));
+  float lf = log2(1.0 / max(256.0 * g * u_tile.x, 1e-12));
+  int L = int(clamp(floor(lf + 0.5), 0.0, u_tile.y));
+  for (int i = 0; i < 20; i++) {
+    float n = exp2(float(L));
+    vec2 A = u_tcen.xy * exp2(float(L) - 20.0);
+    vec2 fA = floor(A);
+    vec2 f = (A - fA) + u_tcen.zw * exp2(float(L) - 20.0) + d * n;
+    vec2 tf = floor(f);
+    vec2 t = fA + tf;
+    t.x -= n * floor(t.x / n);
+    if (t.y >= 0.0 && t.y < n) {
+      ivec2 ti = ivec2(t);
+      uvec4 e = texelFetch(u_ptab, ivec2(ti.x & 31, (ti.y & 31) + L * 32), 0);
+      if (e.r != 0u && e.g == uint(ti.x) && e.b == uint(ti.y)) {
+        // texel centres at the tile edges, so neighbouring tiles meet without a clamped seam
+        vec2 uv = ((f - tf) * 255.0 + 0.5) / 256.0;
+        return vec4(textureLod(u_atlas, vec3(uv, float(e.r - 1u)), 0.0).rgb, 1.0);
+      }
+    }
+    if (L == 0) break;
+    L--;
+  }
+  return vec4(0.0);
+}
+#endif
+
 #if !defined(MESH) && !defined(FLAT)
 // Longitude east of the view centre under a screen pixel; rays past the limb graze it.
 float relLon(vec2 px) {
@@ -335,7 +373,26 @@ void main() {
 
   float mu = dot(nE, u_sun);
   float dayAmt = smoothstep(-0.1, 0.12, mu);
-  vec3 lit = day * (0.12 + 1.05 * pow(max(mu, 0.0), 0.55));
+#ifdef TILES
+  {
+#ifdef FLAT
+    vec2 dm = vec2(v_px.x, -v_px.y) / (u_view.z * TAU);
+#else
+    float latc = clamp(lat, -1.4844222, 1.4844222);
+    vec2 dm = vec2(lonU / TAU + 0.5, 0.5 - log(tan(PI * 0.25 + latc * 0.5)) / TAU);
+#endif
+    vec4 tc = tileColor(dm);
+    day = mix(day, toLinear(tc.rgb), tc.a * smoothstep(1.4844, 1.455, abs(lat)));
+  }
+  // zoomed in, imagery reads like a map: even daylight, no terminator or night side
+  mu = mix(mu, 1.0, u_tile.z);
+  dayAmt = mix(dayAmt, 1.0, u_tile.z);
+#endif
+  float flatL = 0.0;
+#ifdef TILES
+  flatL = u_tile.z;
+#endif
+  vec3 lit = day * mix(0.12 + 1.05 * pow(max(mu, 0.0), 0.55), 1.0, flatL);
   vec3 night = vec3(1.0, 0.72, 0.38) * lights * lights * 1.3 + day * 0.0035;
   vec3 col = mix(night, lit, dayAmt);
   col += vec3(1.0, 0.42, 0.16) * exp(-abs(mu) * 30.0) * 0.018 * (1.0 - water * 0.5);
