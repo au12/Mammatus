@@ -102,14 +102,15 @@ family can use it from anywhere.
 | A grey afternoon over Puget Sound: a stratus deck, uneven and brighter where it thins, the low sun under its edge | Looking up into a deep rain cloud: darker under its thicker reaches, shreds of scud beneath the base |
 
 <p align="center">
-  <img src="docs/screenshots/mobile-map.jpg" width="19%" alt="Mobile map">
-  <img src="docs/screenshots/mobile-fronts.jpg" width="19%" alt="Mobile fronts">
-  <img src="docs/screenshots/mobile-globe.jpg" width="19%" alt="Mobile globe">
-  <img src="docs/screenshots/mobile-forecast.jpg" width="19%" alt="Mobile meteogram">
-  <img src="docs/screenshots/mobile-sky.jpg" width="19%" alt="Mobile Sky view">
+  <img src="docs/screenshots/mobile-map.jpg" width="16%" alt="Mobile map">
+  <img src="docs/screenshots/mobile-picker.jpg" width="16%" alt="Mobile layer picker">
+  <img src="docs/screenshots/mobile-fronts.jpg" width="16%" alt="Mobile fronts">
+  <img src="docs/screenshots/mobile-globe.jpg" width="16%" alt="Mobile globe">
+  <img src="docs/screenshots/mobile-forecast.jpg" width="16%" alt="Mobile meteogram">
+  <img src="docs/screenshots/mobile-sky.jpg" width="16%" alt="Mobile Sky view">
 </p>
 
-<p align="center"><sub>Meteogram, sounding and Sky view screenshots use demo data; the maps are real model output.</sub></p>
+<p align="center"><sub>Meteogram, sounding, layer picker and Sky view screenshots use demo data; the maps are real model output.</sub></p>
 
 ## Install on Unraid
 

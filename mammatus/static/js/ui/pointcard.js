@@ -33,6 +33,7 @@ export class PointCard {
         h("button", { class: "btn sm", onclick: () => app.selectPoint(p, { tab: "alerts" }) }, h("span", { html: icon("alert", 15) }), "Alerts")));
     document.getElementById("ui").append(this.el);
     document.body.classList.add("card-open");
+    this.app.dockWatch?.(this.el);
     this._placed = null;
     this._size = null;
     this.update();
@@ -112,6 +113,7 @@ export class PointCard {
     this.el?.remove();
     this.el = null;
     document.body.classList.remove("card-open");
+    this.app.dock?.();
     if (clearMarker) { this.p = null; this.marker.style.display = "none"; }
   }
 }

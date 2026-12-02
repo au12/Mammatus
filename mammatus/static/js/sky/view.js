@@ -1262,10 +1262,15 @@ export class SkyView {
       t.el.style.transform = `translateY(${p.y.toFixed(1)}px)`;
       t.el.style.opacity = p.ok && p.y > 54 && p.y < H - 8 ? "" : "0";
     }
+    // boxes [x0, x1, y0, y1] already taken by a label beside the ruler: the freezing level's and the layer
+    // tags', which the observed bases' labels then keep clear of (on a phone they all share one narrow strip)
+    const taken = [];
     if (this.frz != null) {
       const p = proj(this.frz);
       this.frzEl.style.transform = `translateY(${p.y.toFixed(1)}px)`;
       this.frzEl.style.display = "";
+      const txt = this.frzEl.firstChild.textContent;
+      if (txt) taken.push([100, 110 + txt.length * 6, p.y - 6, p.y + 4]);
     } else this.frzEl.style.display = "none";
     const c0 = proj(0), c1 = proj(ZTOP);
     this.colEl.style.transform = `translate(${c0.x.toFixed(1)}px, ${c1.y.toFixed(1)}px)`;
@@ -1278,6 +1283,9 @@ export class SkyView {
       let y = (pb.y + pt.y) / 2;
       for (const q of placed) if (Math.abs(q - y) < 40) y = q - 40;
       placed.push(y);
+      // (a tag only moves up and down, so its left and right edges are read once per width)
+      if (el._box?.W !== W) { const r = el.getBoundingClientRect(); el._box = { W, x0: r.left, x1: r.right }; }
+      taken.push([el._box.x0, el._box.x1, y - 18, y + 18]);
       el.style.transform = `translateY(${(y - 18).toFixed(1)}px)`;
       el.style.setProperty("--span", `${Math.max(4, pb.y - pt.y).toFixed(1)}px`);
       el.style.setProperty("--off", `${(pt.y - (y - 18)).toFixed(1)}px`);
@@ -1295,10 +1303,18 @@ export class SkyView {
     // observed bases from the nearest airport
     if (this.obs?.length && this.obsShown()) {
       const s = this.obs[0];
-      this.obsEl.replaceChildren(...s.layers.map((l) => {
-        const p = proj((l.base - (this.cur?.head.elev || 0) + (s.elev || 0)) / 1000);
-        return h("div", { class: "ob", style: { transform: `translateY(${p.y.toFixed(1)}px)`, width: `${Math.max(60, p.x - 20).toFixed(0)}px` } },
-          h("i", {}), h("span", {}, `${s.id} ${l.cover} ${heightOne(l.base)}`));
+      // A label sits on the end of its line. Where another label is already there it steps under the
+      // line, then further out either way, until it is clear (its text carries the height it stands for).
+      const free = (b) => taken.every((q) => b[1] <= q[0] || b[0] >= q[1] || b[3] <= q[2] || b[2] >= q[3]);
+      const rows = s.layers.map((l) => ({ l, p: proj((l.base - (this.cur?.head.elev || 0) + (s.elev || 0)) / 1000) })).sort((a, b) => a.p.y - b.p.y);
+      this.obsEl.replaceChildren(...rows.map(({ l, p }) => {
+        const txt = `${s.id} ${l.cover} ${heightOne(l.base)}`;
+        const end = 20 + Math.max(60, p.x - 20), lw = txt.length * 5.9 + 6;
+        const box = (off) => [end - lw, end, p.y + off - 6.5, p.y + off + 6.5];
+        const off = [-9, 12, -22, 25, -35, 38].find((o) => free(box(o))) ?? -9;
+        taken.push(box(off));
+        return h("div", { class: "ob", style: { transform: `translateY(${p.y.toFixed(1)}px)`, width: `${(end - 20).toFixed(0)}px` } },
+          h("i", {}), h("span", { style: { top: `${off - 7}px` } }, txt));
       }));
     } else this.obsEl.replaceChildren();
     this.placeCompass(cam);

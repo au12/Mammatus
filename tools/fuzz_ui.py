@@ -250,10 +250,13 @@ class Fuzzer:
         self.click_any(".layerpill")
         self.page.wait_for_timeout(200)
         if self.rng.random() < 0.5:
-            self.click_any(".picker .mrow")
+            self.click_any(".picker .pk-model:not(.dis)")
             self.page.wait_for_timeout(150)
-            self.click_any(".picker .chip")
-        self.click_any(".picker .prod:not(.dis)")
+            if self.rng.random() < 0.5:
+                self.click_any(".picker .pk-cat")
+                self.page.wait_for_timeout(150)
+            self.click_any(".picker .pk-run")
+        self.click_any(".picker .pk-item:not([disabled])")
 
     def a_layers(self):
         self.click_any("button[aria-label='Map layers']")

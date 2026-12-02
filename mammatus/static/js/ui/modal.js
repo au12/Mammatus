@@ -3,7 +3,8 @@ import { h } from "../util.js";
 import { icon } from "./icons.js";
 
 export function openModal({ title, sections, initial, width, onClose }) {
-  const back = h("div", { class: "modal-back", role: "dialog", "aria-modal": "true", "aria-label": title });
+  // (sectioned dialogs, like settings, become a full-height sheet on phones)
+  const back = h("div", { class: `modal-back${sections.length > 1 ? " sheet" : ""}`, role: "dialog", "aria-modal": "true", "aria-label": title });
   const pane = h("div", { class: "pane" });
   const nav = sections.length > 1 ? h("nav") : null;
   const modal = h("div", { class: "modal glass-strong", style: width ? { width } : null },

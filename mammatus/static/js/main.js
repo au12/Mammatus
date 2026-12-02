@@ -193,6 +193,34 @@ class App {
     this.loadbar = h("div", { class: "loadingbar" });
     ui.append(this.readout, this.attrib);
     document.body.append(this.loadbar);
+    this.bindDock();
+  }
+
+  // The legend, the point card and the map buttons sit above the timeline, and each of them changes height
+  // (overlay rows, alert chips, larger controls on touch screens). Fixed offsets in the stylesheet let them
+  // run into each other, so the heights are measured and handed to it:
+  //   --tl-h   the timeline
+  //   --mid-h  what a phone stacks on the timeline (the point card when one is open, else the legend) plus its gap
+  bindDock() {
+    const root = document.documentElement.style;
+    let raf = 0, last = "";
+    const measure = () => {
+      raf = 0;
+      const tl = this.timeline.el.offsetHeight;
+      const mid = (this.card.el || this.legend.el).offsetHeight;   // (a hidden legend measures 0)
+      const key = `${tl}|${mid}`;
+      if (key === last || !tl) return;
+      last = key;
+      root.setProperty("--tl-h", `${tl}px`);
+      root.setProperty("--mid-h", `${mid ? mid + 8 : 0}px`);
+    };
+    this.dock = () => { if (!raf) raf = requestAnimationFrame(measure); };
+    if (typeof ResizeObserver !== "function") { this.dockWatch = this.dock; window.addEventListener("resize", this.dock); measure(); return; }
+    const ro = new ResizeObserver(this.dock);
+    ro.observe(this.timeline.el);
+    ro.observe(this.legend.el);
+    this.dockWatch = (el) => { ro.observe(el); measure(); };
+    measure();
   }
 
   renderAvatar() {

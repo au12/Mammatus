@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.5.1 — 2026-12-02
+
+A new layer picker, a phone layout whose pieces no longer run into each other, and controls sized for fingers.
+
+### Changes
+- **A new layer picker.** The scrolling row of model tabs over a wall of colour bars is now one organized
+  panel. Sources sit in a grid, every model and Live in view at once with its newest run, and the runs to
+  choose from under them. The layers are large tiles with a colour swatch, grouped under Surface,
+  Precipitation, Winter, Severe and Upper air, and a bar above them jumps to a group and follows as you
+  scroll. On a phone the picker is a sheet that slides up over a dimmed map and closes with its X, a drag
+  on its header or a tap outside; on a wide screen it is still a popover under the pill.
+- **Picking is quicker.** Tapping a model switches the map to it straight away when it has the layer on
+  show, and leaves the picker open for the next choice. A layer the model doesn't have is no longer a
+  greyed-out dead end: it says which models carry it ("HRRR only") and tapping it goes there. Older runs
+  can now be chosen on a phone too.
+- **Controls sized for fingers.** On touch screens and phone-width windows the buttons, chips, tabs,
+  segmented choices, close buttons and sliders are now 40 to 46 px (many were 24 to 30), the timeline's
+  track and handle are larger, and the few that stay compact (the timeline's Now button, the settings
+  switches, the legend's "Jump to now") take a larger invisible touch area.
+- Settings opens as a full-height sheet on phones, with one units choice per row.
+
+### Fixes
+- **Phone panels overlapped.** The layer picker ran under the timeline, so the play button and the
+  scrubber showed below it; the zoom buttons sat half behind an open point card; the legend's bottom edge
+  was under the timeline; and with lightning and fronts on, the legend grew up into the zoom buttons. The
+  offsets were fixed numbers in the stylesheet. The timeline, legend and point card are now measured, and
+  whatever sits above them is placed from those heights, so they stack with an even gap at any size.
+- Panels are sized to the part of the page you can see. Browsers with a toolbar that slides away (Firefox
+  and Chrome on Android, Safari) report a taller page than the visible one, which pushed sheets and menus
+  past the bottom edge.
+- The point card sits directly on the timeline instead of floating above a gap, and can't grow taller
+  than the room under the top bar. On short phones the zoom buttons step aside while it is open.
+- Settings no longer leaves the timeline showing through around it on a phone.
+- The legend no longer shows through around the open layer picker.
+- On narrow phones the pill keeps the layer's name readable: the second line is shortened
+  ("MRMS · live") and the chevron gives up its room.
+- Text fields are 16 px on touch screens, so iOS doesn't zoom the page in when one takes focus.
+- A small phone held sideways lays the zoom buttons out in a row so they clear the top bar.
+- Sky view: an observed cloud base's label could print over the freezing-level label, a cloud layer's tag
+  or another base's label; it now steps clear of them. The close button no longer sits on top of the open
+  options menu or the cloud layer card, the "ECMWF est." choice no longer breaks onto two lines, and the
+  options menu stays above the timeline.
+
 ## 1.5.0 — 2026-11-30
 
 ### New
