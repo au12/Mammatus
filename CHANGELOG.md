@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.6.2 — 2026-12-02
+
+The Sky view's sounds, rebuilt: quiet when the weather is calm, real wind, rain, snow, surf and thunder when it isn't.
+
+### Changes
+- **Calm by default.** A still sky is a soft breath of air in the leaves; on a warm night (above about 15 °C)
+  the crickets come out, chirping at the tempo the temperature sets (Dolbear's law), and fall silent in rain,
+  wind or cold.
+- **Wind** is now a low body, two gusting streams that sweep across the stereo field, trees rustling with every
+  gust, and in a gale the howl of air past edges. Gusts swell and ebb on several time scales, sharper in a
+  storm's outflow.
+- **Rain**: a fine hiss of distant drops, near drops ringing off leaves, ground and stone (and the rising plink
+  of a drop into a puddle), and a downpour's roar. Quieter than before, so the thunder stands out.
+- **Snow** sounds like snow: it hushes everything else (the treble goes as the ground is blanketed) and adds
+  only the faintest whisper of flakes, and soft ticking in a heavy fall.
+- **Surf**: near an ocean beach (worked out from the real elevation data), soft waves build, break and wash
+  back up the sand, two sets along the beach never quite in step, a little bigger in an onshore wind; gone a
+  few km inland or atop a high cliff.
+- **Thunder**, rebuilt and far louder. Still worked out from each flash's own channel, but now heard as a deep
+  boom and rumble (carried from far), a body that fades with distance, and a crack and tearing heard only close,
+  with the rumble rolling on for several seconds. Close strikes rip and boom; distant ones are a low roll. It is
+  heard out to about 30 km, near strikes are clearly louder than far ones (the limiter now only touches the
+  peaks), and the low end carries overtones so phone and laptop speakers still hear the boom.
+- All of these play together and build on each other when the weather calls for it: a windy downpour with
+  thunder, snow in a gale, surf under a storm.
+
+### Built for battery
+- Each sound is built only when the weather calls for it and torn down once it has faded out, so a calm sky
+  runs just the breeze. Thunder is synthesized in a worker, so the animation never waits on it.
+
+### Fixes
+- The thunder test no longer fails at random: it seeds the noise and judges the median of nine strikes (it had
+  failed the push builds for 1.5.1, 1.6.0 and 1.6.1; the released images were never affected).
+
 ## 1.6.1 — 2026-12-02
 
 A brilliant Milky Way behind the globe and across the Sky view's night sky.

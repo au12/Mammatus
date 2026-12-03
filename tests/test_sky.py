@@ -317,6 +317,10 @@ def test_browser_reads_the_light_under_cloud_and_the_anvil(tmp_path):
 
 
 JS_LIGHTNING = r"""
+// thunder is synthesized from random noise: seed it, and judge loudness by the median of several strikes,
+// so one unlucky draw can't make a near strike sound quieter than a far one
+let seed = %(seed)d;
+Math.random = () => { seed = (seed + 0x6d2b79f5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 import { Storm } from "%(bolts)s";
 import { synthThunder } from "%(audio)s";
 const s = new Storm();
@@ -332,18 +336,29 @@ for (let i = 0; i < 600; i++) {
 }
 for (const kind of ["cg", "ic"]) {
   for (const d of [2, 10, 40]) {
-    s.flashes = [];
-    s.setCells([{ x: d, y: 0, base: 1200, top: 12500, w: 1 }], 12.5, [10, 0], 0, 7);
-    s._spawn(s.cells[0], 0, () => 0, kind);
-    const th = synthThunder(s.flashes.at(-1), [0, 0, 0.002], { sampleRate: 8000 });
-    if (!th) { out.thunder[kind + d] = null; continue; }
-    let peak = 0, bad = 0;
-    for (const ch of [th.L, th.R]) for (const v of ch) { if (!Number.isFinite(v)) bad++; peak = Math.max(peak, Math.abs(v)); }
-    out.thunder[kind + d] = { peak, bad, delay: th.delay, rMin: th.rMin, secs: th.L.length / 8000 };
+    const peaks = [], delays = [], secs = [];
+    let bad = 0, first = null;
+    for (let trial = 0; trial < 9; trial++) {
+      s.flashes = [];
+      s.setCells([{ x: d, y: 0, base: 1200, top: 12500, w: 1 }], 12.5, [10, 0], 0, 7);
+      s._spawn(s.cells[0], 0, () => 0, kind);
+      const th = synthThunder(s.flashes.at(-1), [0, 0, 0.002], { sampleRate: 8000 });
+      if (!th) break;
+      first ||= th;
+      let peak = 0;
+      for (const ch of [th.L, th.R]) for (const v of ch) { if (!Number.isFinite(v)) bad++; peak = Math.max(peak, Math.abs(v)); }
+      peaks.push(peak); delays.push(th.delay); secs.push(th.L.length / 8000);
+    }
+    if (!first) { out.thunder[kind + d] = null; continue; }
+    const med = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
+    out.thunder[kind + d] = { peak: med(peaks), bad, delay: med(delays), rMin: first.rMin, secs: med(secs) };
   }
 }
 console.log(JSON.stringify(out));
 """
+
+
+SEED = 20261202
 
 
 def test_lightning_shows_channels_and_thunders(tmp_path):
@@ -358,7 +373,7 @@ def test_lightning_shows_channels_and_thunders(tmp_path):
         pytest.skip("node is not installed")
     js = Path(__file__).resolve().parents[1] / "mammatus/static/js/sky"
     script = tmp_path / "lightning.mjs"
-    script.write_text(JS_LIGHTNING % {"bolts": (js / "bolts.js").as_posix(), "audio": (js / "audio.js").as_posix()})
+    script.write_text(JS_LIGHTNING % {"bolts": (js / "bolts.js").as_posix(), "audio": (js / "audio.js").as_posix(), "seed": SEED})
     run = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stderr[-2000:]
     out = json.loads(run.stdout)

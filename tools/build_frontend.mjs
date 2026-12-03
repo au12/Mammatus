@@ -30,10 +30,14 @@ const w = await esbuild.build({ ...common, entryPoints: [path.join(src, "js/data
 const workerFile = Object.keys(w.metafile.outputs).find((f) => f.endsWith(".js"));
 const workerUrl = "/assets/" + path.basename(workerFile);
 
+const tw = await esbuild.build({ ...common, entryPoints: [path.join(src, "js/sky/thunder-worker.js")], outdir: path.join(out, "assets"),
+  entryNames: "thunder-[hash]", format: "esm", metafile: true });
+const thunderUrl = "/assets/" + path.basename(Object.keys(tw.metafile.outputs).find((f) => f.endsWith(".js")));
+
 // 2. app (code-split: settings + QR vendor load on demand)
 const a = await esbuild.build({ ...common, entryPoints: [path.join(src, "js/main.js")], outdir: path.join(out, "assets"),
   entryNames: "app-[hash]", chunkNames: "chunk-[hash]", splitting: true, format: "esm", metafile: true,
-  define: { __WORKER_URL__: JSON.stringify(workerUrl) } });
+  define: { __WORKER_URL__: JSON.stringify(workerUrl), __THUNDER_WORKER_URL__: JSON.stringify(thunderUrl) } });
 const appFile = Object.entries(a.metafile.outputs).find(([, o]) => o.entryPoint)?.[0];
 
 // 3. css

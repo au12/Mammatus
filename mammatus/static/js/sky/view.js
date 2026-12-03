@@ -273,6 +273,8 @@ export class SkyView {
       if (token !== this._demToken || !this.isOpen) return;
       this.r.setDem(t, pyr);
       this.dem = t;
+      this.coastKm = this.coastFrom(t);
+      this.updateSound();
       this._demKey = t.key;
       this.reliefTo(1, 1150);
       this.renderTitle();
@@ -1377,7 +1379,7 @@ export class SkyView {
       h("small", { class: "note" }, "Auto uses HRRR, then RRFS, then GFS: the models' own cloud water. ECMWF comes from Open-Meteo and is estimated from humidity."),
       h("h6", {}, "Show"),
       sw("Observed cloud bases", "Nearest airport ceilometer, near the current time", this.prefs.skyObs !== false, (v) => { app.savePref("skyObs", v); if (v) this.loadObserved(); this._ovSig = null; this.dirty = true; this.kick(); }),
-      sw("Sound", "Rain, wind and thunder", !!this.prefs.skySound, (v) => { app.savePref("skySound", v); if (v) this.sound.start().then(() => this.updateSound(), (e) => toastError(e)); else this.sound.stop(); }),
+      sw("Sound", "Wind, rain, snow, surf and thunder", !!this.prefs.skySound, (v) => { app.savePref("skySound", v); if (v) this.sound.start().then(() => this.updateSound(), (e) => toastError(e)); else this.sound.stop(); }),
     ];
     if (window.DeviceOrientationEvent && isTouch()) items.push(sw("Tilt to look around", "Move your phone for a little parallax", !!this.prefs.skyTilt, (v) => { app.savePref("skyTilt", v); if (v) this.enableTilt(true); else this.disableTilt(); }));
     items.push(h("div", { class: "row-btns" },
@@ -1417,11 +1419,42 @@ export class SkyView {
   }
 
   updateSound() {
-    if (!this.sound.on || !this.cur) return;
+    if (!this.cur || !this.p) return;
     const hd = this.cur.head;
-    const wc = hd.precip?.wc || 0;
-    const rate = Math.pow(wc / 0.072, 1 / 0.88);
-    this.sound.set({ rain: hd.precip?.kind === "none" ? 0 : rate, wind: Math.hypot(hd.profile.u[1], hd.profile.v[1]) * 0.7, snow: hd.precip?.kind === "snow", storm: (hd.cells || []).length > 0 });
+    const wc = hd.precip?.wc || 0, kind = hd.precip?.kind || "none";
+    // rain falls at several m/s, snow at about one: the same water in the air is a tenth of the snowfall rate
+    const rain = kind === "rain" ? Math.pow(wc / 0.072, 1 / 0.88) : 0;
+    const snow = kind === "snow" ? wc * 3.6 : 0;
+    const t2 = hd.sfc?.t2m;
+    const tempC = Number.isFinite(t2) ? t2 - 273.15 : (hd.profile.t?.[0] ?? 288) - 273.15;
+    const sun = A.sun(new Date((this.t || Date.now() / 1000) * 1000), this.p.lat, this.p.lon);
+    // the surf: loud on the beach, gone a few km inland or atop a high cliff
+    const surf = (1 - smooth(0.25, 3, this.coastKm ?? Infinity)) * (1 - smooth(30, 160, this.dem?.elev ?? 0));
+    this.sound.set({
+      rain, snow, tempC, surf,
+      wind: Math.hypot(hd.profile.u[1], hd.profile.v[1]) * 0.7,
+      storm: (hd.cells || []).length > 0,
+      night: 1 - smooth(-12, -3, sun.el),
+    });
+  }
+
+  // How far the open sea is (km), from the real ground (the elevation tiles hold the sea at sea level):
+  // Infinity inland, or when only a few low fields lie at sea level
+  coastFrom(t) {
+    if (!t?.real) return Infinity;
+    const S = t.size, a = t.layers[0], H = t.half[0], px = 2 * H / S, sea = t.sea + 0.0006;
+    const step = Math.max(1, S >> 9);
+    let best = Infinity, n = 0, all = 0;
+    for (let j = 0; j < S; j += step) {
+      for (let i = 0; i < S; i += step) {
+        all++;
+        if (a[j * S + i] > sea) continue;
+        n++;
+        const d = Math.hypot((i + 0.5) * px - H, (j + 0.5) * px - H);
+        if (d < best) best = d;
+      }
+    }
+    return n / all > 0.04 ? best : Infinity;
   }
 
   // real strikes from the GOES lightning mapper inside the box, when looking at "now"
