@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.3 — 2026-12-02
+
+The Milky Way behind the globe, at the right scale.
+
+### Changes
+- **Seen through a wide lens.** The sky behind the globe was drawn through the globe's own narrow 30° view,
+  which blew the Milky Way up to fill the screen. It now has a lens of its own, about 110° across the screen's
+  diagonal (the way Google Earth shows it), so the band crosses the view as a ribbon among the stars, and the
+  stars are drawn the same way. The map is sharper too, since it's no longer magnified as much.
+- **Dimmer**, about halfway between the previous version and Google Earth's: darker lanes and space, the faint
+  stars a little softer. The Sky view is unchanged.
+
 ## 1.6.2 — 2026-12-02
 
 The Sky view's sounds, rebuilt: quiet when the weather is calm, real wind, rain, snow, surf and thunder when it isn't.

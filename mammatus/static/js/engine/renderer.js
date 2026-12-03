@@ -511,9 +511,15 @@ export class Renderer extends EventTarget {
     this.requestRender();
   }
 
+  // The sky behind the globe is seen through a far wider lens than the globe itself (the globe's narrow 30
+  // degrees would blow the Milky Way up to fill the screen): about 110 degrees across the screen's diagonal,
+  // like looking out of a spacecraft window, so the band crosses the view as a ribbon among the stars.
+  _skyF() { return Math.hypot(this.canvas.width, this.canvas.height) / 2 / Math.tan(55 * Math.PI / 180); }
+
   _drawSky(common, fade) {
     const gl = this.gl;
     gl.bindVertexArray(null);
+    const skyF = this._skyF();
     if (this.tex.sky) {
       const p = this.prog("sky", S.SKY_VS, S.SKY_FS);
       gl.useProgram(p.prog);
@@ -521,8 +527,9 @@ export class Renderer extends EventTarget {
       gl.uniform1f(p.uniforms.u_gmst, this.timeInfo.gmst);
       gl.uniform1f(p.uniforms.u_fade, fade);
       // texels per screen pixel (the camera's focal length is in device pixels per radian)
-      gl.uniform1f(p.uniforms.u_skyLod, Math.max(0, Math.log2(this.skyWidth / (2 * Math.PI * this.camera.f * this.camera.dpr))));
-      gl.uniform1f(p.uniforms.u_skyGain, 0.8);
+      gl.uniform1f(p.uniforms.u_skyLod, Math.max(0, Math.log2(this.skyWidth / (2 * Math.PI * skyF))));
+      gl.uniform1f(p.uniforms.u_skyGain, 0.55);
+      gl.uniform1f(p.uniforms.u_skyF, skyF);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.tex.sky);
       gl.uniform1i(p.uniforms.u_sky, 0);
@@ -538,6 +545,7 @@ export class Renderer extends EventTarget {
       common(sp);
       gl.uniform1f(sp.uniforms.u_gmst, this.timeInfo.gmst);
       gl.uniform1f(sp.uniforms.u_dpr, this.camera.dpr);
+      gl.uniform1f(sp.uniforms.u_skyF, skyF);
       gl.uniform1f(sp.uniforms.u_fade, fade);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.stars.dir);
       gl.enableVertexAttribArray(sp.attribs.a_dir);
