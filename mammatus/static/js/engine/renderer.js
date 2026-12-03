@@ -164,6 +164,7 @@ export class Renderer extends EventTarget {
 
   setStars(stars) {
     const gl = this.gl;
+    if (this.stars) { gl.deleteBuffer(this.stars.dir); gl.deleteBuffer(this.stars.mt); }
     this.stars = { dir: buffer(gl, stars.dir), mt: buffer(gl, stars.mt), count: stars.count };
     this.surfaceVersion++;
     this.requestRender();
@@ -501,48 +502,27 @@ export class Renderer extends EventTarget {
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
   }
 
-  // The Milky Way depends only on the direction on the sky, so it is rendered once into an
-  // equirectangular texture (celestial coordinates) instead of evaluating fractal noise per pixel per frame.
-  _bakeSky() {
+  // The Milky Way: a painted all-sky map (milkyway.js), sampled at the mip level the zoom calls for.
+  setMilkyWay(mw) {
     const gl = this.gl;
-    const W = this.lowPower ? 1024 : 2048, H = W / 2;
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const fb = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
-      const p = this.prog("skybake", S.SKY_VS, S.SKYBAKE_FS);
-      gl.useProgram(p.prog);
-      gl.viewport(0, 0, W, H);
-      gl.disable(gl.BLEND);
-      gl.uniform4f(p.uniforms.u_vp, W, H, 0, 0);
-      this._bindQuad(p);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      gl.disableVertexAttribArray(p.attribs.a_pos);
-      gl.enable(gl.BLEND);
-      this.tex.sky = tex;
-    } else { gl.deleteTexture(tex); this.tex.sky = null; }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.deleteFramebuffer(fb);
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    if (this.tex.sky) gl.deleteTexture(this.tex.sky);
+    this.tex.sky = imageTexture(gl, mw.img, { aniso: this.aniso });
+    this.skyWidth = mw.width;
+    this.requestRender();
   }
 
   _drawSky(common, fade) {
     const gl = this.gl;
     gl.bindVertexArray(null);
-    if (this.tex.sky === undefined) this._bakeSky();
     if (this.tex.sky) {
       const p = this.prog("sky", S.SKY_VS, S.SKY_FS);
       gl.useProgram(p.prog);
       common(p);
       gl.uniform1f(p.uniforms.u_gmst, this.timeInfo.gmst);
       gl.uniform1f(p.uniforms.u_fade, fade);
+      // texels per screen pixel (the camera's focal length is in device pixels per radian)
+      gl.uniform1f(p.uniforms.u_skyLod, Math.max(0, Math.log2(this.skyWidth / (2 * Math.PI * this.camera.f * this.camera.dpr))));
+      gl.uniform1f(p.uniforms.u_skyGain, 0.8);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.tex.sky);
       gl.uniform1i(p.uniforms.u_sky, 0);

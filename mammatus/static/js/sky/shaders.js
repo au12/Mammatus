@@ -1105,40 +1105,6 @@ void main() {
   o = vec4(mix(c / w + u_night, rim ? u_stRim : u_stDome.rgb, u_stDome.a), 1.0);
 }`;
 
-// The Milky Way and the night's faintest light, drawn once into an all-sky map (equatorial coordinates):
-// a band along the galactic plane, bright and broad toward Sagittarius, split by dust lanes.
-export const MILKY_FS = /* glsl */ `#version 300 es
-precision highp float;
-precision highp sampler2D;
-#define PI 3.14159265
-uniform vec2 u_size;
-uniform highp sampler3D u_noise;
-out vec4 o;
-// equatorial (J2000) -> galactic
-const mat3 GAL = mat3(-0.0548755604, 0.4941094279, -0.8676661490,
-                      -0.8734370902, -0.4448296300, -0.1980763734,
-                      -0.4838350155, 0.7469822445, 0.4559837762);
-float n3(vec3 p, float lod) { return textureLod(u_noise, p, lod).r; }
-void main() {
-  vec2 uv = gl_FragCoord.xy / u_size;
-  float ra = uv.x * 2.0 * PI, dec = (uv.y - 0.5) * PI;
-  vec3 e = vec3(cos(dec) * cos(ra), cos(dec) * sin(ra), sin(dec));
-  vec3 g = GAL * e;                                    // x toward the galactic centre, z toward the pole
-  float b = asin(clamp(g.z, -1.0, 1.0)), l = atan(g.y, g.x);
-  float core = exp(-l * l / 0.9);                      // brighter and thicker toward the centre
-  float width = mix(0.085, 0.22, core);
-  float band = exp(-b * b / (2.0 * width * width));
-  // clouds of stars and lanes of dust (noise read on the sphere itself, so there is no seam)
-  float clouds = n3(g * 1.7 + 0.31, 0.0) * 0.6 + n3(g * 4.3 + 0.7, 0.0) * 0.4;
-  float dust = n3(g * vec3(2.6, 2.6, 7.0) + 0.13, 0.0);
-  float rift = smoothstep(0.52, 0.72, dust) * exp(-b * b / (2.0 * 0.06 * 0.06)) * (0.55 + 0.45 * core);
-  float glow = band * (0.35 + 0.9 * core) * (0.45 + 1.1 * clouds * clouds) * (1.0 - 0.8 * rift);
-  glow += 0.05 * exp(-abs(b) / 0.6);                   // the galaxy's faint outer glow
-  vec3 col = mix(vec3(0.62, 0.72, 1.0), vec3(1.0, 0.82, 0.60), core * (0.4 + 0.6 * band)) * glow;
-  col = mix(col, col * vec3(1.0, 0.72, 0.5), rift * 0.6);     // light through dust is reddened
-  o = vec4(col, 1.0);
-}`;
-
 // ------------------------------------------------------------------ background: sky, sun, moon, terrain
 export const BG_FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -1155,7 +1121,8 @@ uniform sampler2D u_skyLUT;
 uniform sampler2D u_moonLUT;
 uniform sampler2D u_ramp;        // side view backdrop: colour by altitude (x) away from / toward the sun (y), as shown on screen
 uniform float u_rampK;           // ... over the exposure
-uniform sampler2D u_milky;
+uniform sampler2D u_milky;       // the Milky Way (milkyway.js): equatorial, display colour
+uniform float u_milkyW;          // ... its width in texels
 uniform sampler2D u_day;
 uniform sampler2D u_nightTex;
 uniform sampler2D u_shadow;      // optical depth of cloud between the ground and the sun, near the point
@@ -1412,11 +1379,13 @@ vec3 skyAt(vec3 rd, vec2 ndc) {
     vec3 sd = u_stylize > 0.5 ? normalize(u_starCam * vec3(ndc * vec2(u_res.x / u_res.y, 1.0) * 0.55, 1.0)) : rd;
     if (sd.z > -0.02) {
       vec3 eq = u_eqInv * sd;
-      vec2 muv = vec2(atan(eq.y, eq.x) / (2.0 * PI), asin(clamp(eq.z, -1.0, 1.0)) / PI + 0.5);
-      muv.x = fract(muv.x);
+      vec2 muv = vec2(fract(atan(eq.y, eq.x) / (2.0 * PI)), 0.5 - asin(clamp(eq.z, -1.0, 1.0)) / PI);
       float ext = exp(-0.25 / max(sd.z + 0.04, 0.03));
       // (explicit level: the wrap of right ascension would otherwise pick the smallest mip along a seam)
-      col += textureLod(u_milky, muv, 0.0).rgb * u_milkyK * u_starVis * ext;
+      float lod = max(0.0, log2(u_pix * (u_stylize > 0.5 ? 0.55 : 1.0) * u_milkyW / (2.0 * PI)));
+      vec3 mw = textureLod(u_milky, muv, lod).rgb;
+      mw = mix(vec3(dot(mw, vec3(0.2126, 0.7152, 0.0722))), mw, 0.62);   // the photograph's colour, a little calmer to the eye
+      col += mw * mw * (0.35 + 0.65 * mw) * u_milkyK * u_starVis * ext;     // display colour back to light
     }
   }
   return col;
@@ -1506,7 +1475,7 @@ vec3 starColor(float t) {
   c.r = t <= 66.0 ? 1.0 : clamp(1.293 * pow(t - 60.0, -0.1332), 0.0, 1.0);
   c.g = t <= 66.0 ? clamp(0.390 * log(t) - 0.6318, 0.0, 1.0) : clamp(1.1298 * pow(t - 60.0, -0.0755), 0.0, 1.0);
   c.b = t >= 66.0 ? 1.0 : (t <= 19.0 ? 0.0 : clamp(0.5432 * log(t - 10.0) - 1.1962, 0.0, 1.0));
-  return mix(vec3(1.0), c, 0.7);
+  return mix(vec3(1.0), c, 0.8);
 }
 void main() {
   vec3 d = u_eq * a_dir;
@@ -1516,9 +1485,11 @@ void main() {
   // fainter stars drown in haze near the horizon, where the air also makes them twinkle
   float ext = exp(-0.25 / max(d.z + 0.03, 0.03));
   float tw = 1.0 + 0.22 * (1.0 - smoothstep(0.1, 0.7, d.z)) * sin(u_twinkle * (3.0 + fract(a_dir.x * 91.7) * 5.0) + a_dir.y * 311.0);
-  v_a = clamp(pow(10.0, -0.4 * (m - 2.0)) * 0.9 + 0.08, 0.05, 2.5) * u_vis * ext * step(0.0, d.z) * tw;
+  // past the catalogue, the faint stars of milkyway.js: fine, dim points that crowd the Milky Way
+  float faint = max(m - 6.5, 0.0);
+  v_a = clamp(pow(10.0, -0.4 * (m - 2.0)) * 0.9 + 0.5 * exp(-faint * 0.36), 0.03, 2.5) * u_vis * ext * step(0.0, d.z) * tw;
   v_col = starColor(a_mt.y);
-  gl_PointSize = clamp(3.6 - 0.45 * m, 1.3, 4.5) * u_dpr;
+  gl_PointSize = (m < 6.5 ? clamp(3.6 - 0.45 * m, 1.3, 4.5) : mix(2.3, 1.9, min(faint / 4.0, 1.0))) * u_dpr;   // (smaller sprites lose their light to the falloff)
 }`;
 
 export const STAR_FS = /* glsl */ `#version 300 es

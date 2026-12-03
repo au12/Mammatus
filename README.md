@@ -105,6 +105,8 @@ family can use it from anywhere.
 | Sunset from the ground: cumulus catching the last light under high cirrus | Dusk in the side view: three decks against the afterglow, the sun on its way down |
 | ![Sky view under a stratus deck](docs/screenshots/desktop-sky-overcast.jpg) | ![Sky view looking up into a rain cloud](docs/screenshots/desktop-sky-rain.jpg) |
 | A grey afternoon over Puget Sound: a stratus deck, uneven and brighter where it thins, the low sun under its edge | Looking up into a deep rain cloud: darker under its thicker reaches, shreds of scud beneath the base |
+| ![The globe against the Milky Way's core](docs/screenshots/desktop-milkyway-globe.jpg) | ![Sky view: the Milky Way over Asheville on a clear night](docs/screenshots/desktop-milkyway-sky.jpg) |
+| The globe against the galactic core: dust lanes, star clouds and tens of thousands of faint stars | A clear December evening over Asheville, looking up the Milky Way through Cygnus |
 
 <p align="center">
   <img src="docs/screenshots/mobile-map.jpg" width="16%" alt="Mobile map">

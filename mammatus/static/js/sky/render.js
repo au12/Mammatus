@@ -112,7 +112,6 @@ export class SkyRenderer {
     this.bakeSig = this.lightSig = this.skySig = this.moonSig = this.mieSig = this.ambSig = null;
     this.shadowAt = 0;
     this.reset = true;
-    if (this.ready) this._milky();
   }
 
   _prog(name, vs, fs) {
@@ -141,9 +140,8 @@ export class SkyRenderer {
     this.skyLUT = this._target(192, 108, [gl.RGBA16F]);
     this.moonLUT = this._target(96, 54, [gl.RGBA16F]);
     this.amb = this._target(2, 1, [gl.RGBA16F], "nearest");
-    this.milky = this._target(768, 384, [gl.RGBA16F]);
-    gl.bindTexture(gl.TEXTURE_2D, this.milky.tex[0]);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    this.tex.milky = this._tex2D(1, 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    this.milkyW = 1;
     this.shadow = this._target(this.shadowSize, this.shadowSize, [gl.R16F]);
     // the weather and the light in it
     const n = this.volN;
@@ -241,20 +239,24 @@ export class SkyRenderer {
       this.ready = true;
       this.bakeSig = null;
       this.reset = true;
-      this._milky();
     }
   }
 
-  // the Milky Way, painted once
-  _milky() {
+  // the Milky Way: the painted all-sky map shared with the globe (milkyway.js)
+  setMilkyWay(mw) {
     const gl = this.gl;
-    const p = this._use(this._prog("milky", this.shaders.QUAD_VS, this.shaders.MILKY_FS));
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.milky.fb);
-    gl.viewport(0, 0, this.milky.w, this.milky.h);
-    gl.uniform2f(p.uniforms.u_size, this.milky.w, this.milky.h);
-    this._bind(p, "u_noise", this.tex.noise, gl.TEXTURE_3D);
-    this._quad(p);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, mw.img);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.deleteTexture(this.tex.milky);
+    this.tex.milky = t;
+    this.milkyW = mw.width;
   }
 
   async loadEarth(hd) {
@@ -279,6 +281,7 @@ export class SkyRenderer {
 
   setStars(stars) {
     const gl = this.gl;
+    if (this.stars) { gl.deleteBuffer(this.stars.dir); gl.deleteBuffer(this.stars.mt); }
     this.stars = { dir: gl.createBuffer(), mt: gl.createBuffer(), count: stars.count };
     gl.bindBuffer(gl.ARRAY_BUFFER, this.stars.dir);
     gl.bufferData(gl.ARRAY_BUFFER, stars.dir, gl.STATIC_DRAW);
@@ -941,7 +944,7 @@ export class SkyRenderer {
       this._bind(p, "u_skyLUT", this.skyLUT.tex[0]);
       this._bind(p, "u_moonLUT", this.moonLUT.tex[0]);
       this._bind(p, "u_ramp", this.tex.ramp);
-      this._bind(p, "u_milky", this.milky.tex[0]);
+      this._bind(p, "u_milky", this.tex.milky);
       this._demUniforms(p, s);
       this._bind(p, "u_day", this.tex.day);
       this._bind(p, "u_nightTex", this.tex.night);
@@ -965,7 +968,8 @@ export class SkyRenderer {
       gl.uniformMatrix3fv(u.u_eqInv, false, e.eqInv);
       gl.uniformMatrix3fv(u.u_starCam, false, s.cam.starCam);
       gl.uniform1f(u.u_starVis, this.ready ? e.starVis : 0);
-      gl.uniform1f(u.u_milkyK, 0.22 / e.exposure);
+      gl.uniform1f(u.u_milkyK, 2.2 / e.exposure);
+      gl.uniform1f(u.u_milkyW, this.milkyW);
       gl.uniform3fv(u.u_nightAir, e.nightAir);
       this._flashUniforms(p, s);
       this._draw(p);

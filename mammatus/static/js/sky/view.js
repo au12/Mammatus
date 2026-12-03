@@ -11,6 +11,7 @@ import { toast, toastError } from "../ui/toast.js";
 import { fmt, units, compass, toDisplay, label } from "../units.js";
 import { when } from "../time.js";
 import { decodeStars } from "../data/basemap.js";
+import { loadMilkyWay, withFaintStars } from "../milkyway.js";
 import { SkyRenderer, M4, norm, cross } from "./render.js";
 import { Loader, plan, frameIds, mergeBands, flow, inConus, N, NZ, ZTOP } from "./data.js";
 import { fetchTerrain, modelTerrain, EARTH_R } from "./terrain.js";
@@ -114,7 +115,15 @@ export class SkyView {
         this.r = new SkyRenderer(this.canvas, { lowPower: app.renderer.lowPower });
         this.r.onLost = () => { if (this.isOpen) { toast("The Sky view lost its graphics context", { type: "error" }); this.exit(true); } };
         this.r.loadEarth(!app.renderer.lowPower);
-        fetch("/data/stars.bin").then((x) => x.arrayBuffer()).then((b) => this.r.setStars(decodeStars(b))).catch(() => {});
+        const r = this.r;
+        const catalog = fetch("/data/stars.bin").then((x) => x.arrayBuffer()).then(decodeStars);
+        catalog.then((st) => r.setStars(st)).catch(() => {});
+        // the same Milky Way as the globe's (shared, so it's fetched and scattered with stars only once)
+        loadMilkyWay(r.gl, app.renderer.lowPower).then((mw) => {
+          if (r.lost) return;
+          r.setMilkyWay(mw);
+          catalog.then((st) => r.setStars(withFaintStars(st, mw.faint))).catch(() => {});
+        }).catch(() => {});
       }
     } catch (err) {
       toastError(err, "Sky view isn't available");

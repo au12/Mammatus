@@ -441,45 +441,6 @@ out vec2 v_px;
 uniform vec4 u_vp;
 void main() { v_px = a_pos * 0.5 * u_vp.xy; gl_Position = vec4(a_pos, 0.0, 1.0); }`;
 
-// Bakes the Milky Way into an equirectangular texture in celestial coordinates (once).
-// Values are stored x8 so the darkest glows survive 8-bit storage.
-export const SKYBAKE_FS = /* glsl */ `#version 300 es
-precision highp float;
-in vec2 v_px;
-out vec4 o_color;
-uniform vec4 u_vp;
-const float PI = 3.141592653589793;
-
-float hash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
-float noise(vec3 x) {
-  vec3 i = floor(x), f = fract(x);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(mix(hash(i), hash(i + vec3(1, 0, 0)), f.x), mix(hash(i + vec3(0, 1, 0)), hash(i + vec3(1, 1, 0)), f.x), f.y),
-             mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x), mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
-}
-float fbm(vec3 p) { float a = 0.5, s = 0.0; for (int i = 0; i < 5; i++) { s += a * noise(p); p *= 2.03; a *= 0.5; } return s; }
-
-void main() {
-  vec2 uv = v_px / u_vp.xy + 0.5;
-  float ra = (uv.x - 0.5) * 2.0 * PI;
-  float lat = (uv.y - 0.5) * PI;
-  vec3 eq = vec3(cos(lat) * cos(ra), cos(lat) * sin(ra), sin(lat));
-  // equatorial -> galactic (J2000)
-  mat3 G = mat3(-0.0548756, 0.4941094, -0.8676661,
-                -0.8734371, -0.4448296, -0.1980764,
-                -0.4838350, 0.7469823, 0.4559838);
-  vec3 g = G * eq;
-  float b = asin(clamp(g.z, -1.0, 1.0));
-  float l = atan(g.y, g.x);
-  float band = exp(-b * b * 38.0);
-  float bulge = exp(-(l * l * 2.2 + b * b * 30.0));
-  float dust = fbm(g * 9.0 + vec3(3.1));
-  float glowN = fbm(g * 4.0);
-  float mw = (band * (0.55 + 0.75 * glowN) + bulge * 1.4) * smoothstep(0.25, 0.75, dust + 0.15);
-  vec3 col = vec3(0.006, 0.008, 0.016) + vec3(0.55, 0.56, 0.66) * mw * 0.06 + vec3(0.30, 0.20, 0.12) * bulge * 0.03;
-  o_color = vec4(min(col * 8.0, 1.0), 1.0);
-}`;
-
 export const SKY_FS = /* glsl */ `#version 300 es
 precision highp float;
 ${PROJ}
@@ -487,7 +448,9 @@ in vec2 v_px;
 out vec4 o_color;
 uniform float u_gmst;
 uniform float u_fade;
-uniform sampler2D u_sky;
+uniform sampler2D u_sky;   // the Milky Way (milkyway.js): equatorial, display colour
+uniform float u_skyLod;    // its mip level for this zoom (explicit, so the seam at 0h doesn't pick the smallest)
+uniform float u_skyGain;
 void main() {
   vec3 d = normalize(vec3(v_px, -u_vp.z));
   // camera frame -> earth-fixed (x: lon0 meridian, y: north) -> celestial
@@ -496,8 +459,9 @@ void main() {
   float lon = u_view.x + atan(e.x, e.z);
   float lat = asin(clamp(e.y, -1.0, 1.0));
   float ra = lon + u_gmst;
-  vec2 uv = vec2(fract(ra / TAU + 0.5), lat / PI + 0.5);
-  vec3 col = texture(u_sky, uv).rgb / 8.0;
+  vec2 uv = vec2(fract(ra / TAU), 0.5 - lat / PI);
+  vec3 col = textureLod(u_sky, uv, u_skyLod).rgb;
+  col = pow(col, vec3(1.3)) * u_skyGain;   // deeper lanes and darker space, so the globe stays the subject
   o_color = vec4(col * u_fade, 1.0);
 }`;
 
@@ -517,7 +481,7 @@ vec3 starColor(float t) {
   c.r = t <= 66.0 ? 1.0 : clamp(1.293 * pow(t - 60.0, -0.1332), 0.0, 1.0);
   c.g = t <= 66.0 ? clamp(0.390 * log(t) - 0.6318, 0.0, 1.0) : clamp(1.1298 * pow(t - 60.0, -0.0755), 0.0, 1.0);
   c.b = t >= 66.0 ? 1.0 : (t <= 19.0 ? 0.0 : clamp(0.5432 * log(t - 10.0) - 1.1962, 0.0, 1.0));
-  return mix(vec3(1.0), c, 0.55);
+  return mix(vec3(1.0), c, 0.75);
 }
 void main() {
   float ra = atan(a_dir.y, a_dir.x);
@@ -527,8 +491,11 @@ void main() {
   vec2 px = d.xy * u_vp.z / -d.z;
   gl_Position = vec4(px / (0.5 * u_vp.xy), 0.0, 1.0);
   float m = a_mt.x;
-  gl_PointSize = clamp(4.2 - 0.5 * m, 1.5, 5.0) * u_dpr;
-  v_a = clamp(pow(10.0, -0.4 * (m - 3.2)) * 0.75 + 0.2, 0.18, 1.0) * u_fade;
+  // the faint stars past the catalogue (milkyway.js) shrink to fine, dim points: the grain of the Milky Way
+  float faint = max(m - 6.5, 0.0);
+  // (a sprite under ~2 px loses most of its light to the falloff, so they stay 2 px and fade instead)
+  gl_PointSize = (m < 6.5 ? clamp(4.2 - 0.5 * m, 1.5, 5.0) : mix(2.4, 2.0, min(faint / 4.0, 1.0))) * u_dpr;
+  v_a = clamp(pow(10.0, -0.4 * (m - 3.2)) * 0.75 + mix(0.2, 0.62 * exp(-faint * 0.36), step(6.5, m)), 0.05, 1.0) * u_fade;
   v_col = starColor(a_mt.y);
 }`;
 

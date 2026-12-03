@@ -5,6 +5,7 @@ import { Renderer } from "./engine/renderer.js";
 import { BASEMAPS } from "./engine/tiles.js";
 import { Controls } from "./engine/controls.js";
 import { decodeBoundaries, decodeStars } from "./data/basemap.js";
+import { loadMilkyWay, withFaintStars } from "./milkyway.js";
 import { loadImage } from "./engine/gl.js";
 import { Layers } from "./layers.js";
 import { setUnits, fmt, compass, toDisplay, label } from "./units.js";
@@ -75,7 +76,10 @@ class App {
     setTimeZone(this.prefs.tz || catalog.tz);
     await r.loadEarth(!lowPower);
     const [bnd, stars, cities] = await assetsP;
-    r.setStars(decodeStars(stars));
+    const catalogStars = decodeStars(stars);
+    r.setStars(catalogStars);
+    // the Milky Way and its faint stars arrive after the planet: nothing waits on them
+    loadMilkyWay(r.gl, lowPower).then((mw) => { r.setMilkyWay(mw); r.setStars(withFaintStars(catalogStars, mw.faint)); }).catch(() => {});
     this.basemap(decodeBoundaries(bnd));
     this.cities = cities.map(([name, adm, cc, lat, lon, pop, rank]) => ({ name, adm, cc, lat, lon, pop, rank }));
 

@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.6.1 — 2026-12-02
+
+A brilliant Milky Way behind the globe and across the Sky view's night sky.
+
+### Changes
+- **A new Milky Way**, painted to match a photograph of the galactic core taken from the Blue Ridge: a peach-white
+  bulge running to rust and amber along the band, violet-black dust lanes with ragged, filamentary edges,
+  blue-white star clouds where the dust thins, mauve glow at the edges, and the pink knots of the Lagoon,
+  Trifid, Omega and Eagle nebulae near the core. Everything sits where it really is on the sky: the Great Rift,
+  the Pipe, Rho Ophiuchi and the Coalsack; the Sagittarius, Scutum, Cygnus and Carina star clouds; the North
+  America, Carina, Orion and Rosette nebulae; the Magellanic Clouds and Andromeda.
+- **Tens of thousands of faint stars** (magnitude 6.5 to 10.5) make it sparkle: they crowd into the star clouds,
+  thin out in the dust and stay sparse toward the galactic poles, in the colours of real stars. The Sky view
+  twinkles them near the horizon as before.
+- The globe and the Sky view share one map (`img/milkyway-4k.jpg`, from `tools/build_milkyway.py`) and one set
+  of faint stars, so it's downloaded and scattered once. In the Sky view it's turned back into light and dimmed
+  by the air near the horizon, as the stars are.
+
+### Built for battery
+- No new per-frame work: the map replaces the old procedural bake (one texture lookup per sky pixel, at the
+  mip level the zoom calls for), and the faint stars go through the existing star buffers and draw call. The
+  globe still draws only when something changes. Low-power mode scatters half as many faint stars.
+
 ## 1.6.0 — 2026-12-02
 
 A real satellite base map: sharp aerial and satellite imagery from the whole globe down to street level.
