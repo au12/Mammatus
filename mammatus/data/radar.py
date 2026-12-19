@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from .frames import DiskCache, _ECCODES_LOCK, downsample, encode, lod_grid, quantize
-from .grib import register_grid
+from .grib import check_grib2, register_grid
 from .http import FetchError, get_bytes, list_s3
 
 log = logging.getLogger("mammatus.radar")
@@ -112,7 +112,10 @@ class RadarService:
         if not blob:
             raise FetchError("radar scan not found", 404)
         loop = asyncio.get_running_loop()
-        lods = await loop.run_in_executor(self.pool, _process, blob, stamp)
+        try:
+            lods = await loop.run_in_executor(self.pool, _process, blob, stamp)
+        except Exception as exc:  # noqa: BLE001 - a damaged scan is the source's fault, not a crash
+            raise FetchError(f"unreadable radar scan {stamp}: {exc}", 502) from exc
         for lod in (2, 1, 0):
             self.cache.write(self.path(stamp, lod), lods[lod])
 
@@ -136,30 +139,17 @@ class RadarService:
 
 
 async def _list_after(prefix: str, after: str) -> list[tuple[str, int]]:
-    from .http import request
-    import xml.etree.ElementTree as ET
+    from .http import parse_s3_listing, request
 
-    out = []
     params = {"list-type": "2", "prefix": prefix, "start-after": after, "max-keys": "1000"}
     resp = await request("GET", BUCKET + "/", params=params)
-    root = ET.fromstring(resp.content)
-    for el in root.iter():
-        if el.tag.endswith("Contents"):
-            key = size = None
-            for c in el:
-                if c.tag.endswith("Key"):
-                    key = c.text
-                elif c.tag.endswith("Size"):
-                    size = int(c.text or 0)
-            if key:
-                out.append((key, size or 0))
-    return out
+    return parse_s3_listing(resp.content)[0]
 
 
 def _process(blob: bytes, stamp: str) -> tuple[bytes, bytes, bytes]:
     import eccodes
 
-    raw = gzip.decompress(blob)
+    raw = check_grib2(gzip.decompress(blob))
     with _ECCODES_LOCK:
         h = eccodes.codes_new_from_message(raw)
         try:

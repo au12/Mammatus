@@ -994,24 +994,36 @@ async def metar_near(lat: float, lon: float, max_km: float = 70.0) -> list[dict]
         _metar_cache[key] = hit
         if len(_metar_cache) > 200:
             _metar_cache.pop(next(iter(_metar_cache)))
+
+    def num(v):
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+    def text(v, n: int = 200):
+        return v[:n] if isinstance(v, str) else None
+
     out = []
     for m in hit[1]:
-        try:
-            mlat, mlon = float(m["lat"]), float(m["lon"])
-        except (KeyError, TypeError, ValueError):
+        if not isinstance(m, dict):
+            continue
+        mlat, mlon = num(m.get("lat")), num(m.get("lon"))
+        if mlat is None or mlon is None:
             continue
         dy, dx = (mlat - lat) * 111.195, (mlon - lon) * 111.195 * math.cos(math.radians(lat))
         km = math.hypot(dx, dy)
-        if km > max_km:
+        if not km <= max_km:
             continue
         layers = []
-        for c in m.get("clouds") or []:
-            cover, base = str(c.get("cover") or ""), c.get("base")
-            if cover in _OKTAS and isinstance(base, (int, float)):
+        clouds = m.get("clouds")
+        for c in clouds if isinstance(clouds, list) else ():
+            if not isinstance(c, dict):
+                continue
+            cover, base = c.get("cover"), num(c.get("base"))
+            if isinstance(cover, str) and cover in _OKTAS and base is not None and 0 <= base <= 60000:
                 layers.append({"cover": cover, "frac": _OKTAS[cover], "base": round(base * 0.3048)})
-        out.append({"id": m.get("icaoId"), "name": (m.get("name") or "").split(",")[0], "km": round(km, 1),
-                    "time": m.get("obsTime"), "sky": m.get("cover"), "layers": layers,
-                    "elev": m.get("elev"), "raw": (m.get("rawOb") or "")[:200]})
+        obs = m.get("obsTime")
+        out.append({"id": text(m.get("icaoId"), 8), "name": (text(m.get("name")) or "").split(",")[0], "km": round(km, 1),
+                    "time": obs if num(obs) is not None or isinstance(obs, str) else None, "sky": text(m.get("cover"), 8),
+                    "layers": layers, "elev": num(m.get("elev")), "raw": text(m.get("rawOb")) or ""})
     out.sort(key=lambda s: s["km"])
     return out[:3]
 
@@ -1129,9 +1141,10 @@ class SkyService:
         lat, lon = round(lat, 3), round(lon, 3)
         prof = await self.om.sky(lat, lon, om_model)
         times = prof.get("time") or []
-        if not times:
+        usable = [k for k, t in enumerate(times) if isinstance(t, (int, float)) and 0 < t < 4e9]
+        if not usable:
             raise NotAvailable("No profile for this point")
-        i = int(np.argmin(np.abs(np.asarray(times, dtype=np.float64) - when)))
+        i = min(usable, key=lambda k: abs(times[k] - when))
         key = ("om", om_model, times[i], lat, lon)
         hit = self._out.get(key)
         if hit is not None:
@@ -1400,7 +1413,12 @@ class SkyService:
             if blobs is None:
                 raise last or FetchError("no mirror available")
             self.stats["bytes_downloaded"] += sum(len(b) for b in blobs)
-            res = await asyncio.gather(*(loop.run_in_executor(self.pool, fn, blob, *args) for blob in blobs))
+            try:
+                res = await asyncio.gather(*(loop.run_in_executor(self.pool, fn, blob, *args) for blob in blobs))
+            except NotAvailable:
+                raise
+            except Exception as exc:  # noqa: BLE001 - bytes that don't decode are the source's fault, not a crash
+                raise FetchError(f"unreadable GRIB data: {exc}", 502) from exc
             for i, r in zip(chunk, res):
                 out[i] = r
 

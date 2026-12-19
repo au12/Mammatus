@@ -2,6 +2,7 @@
 
 Deterministic and quick by default. For a deep run:  MAMMATUS_FUZZ=20000 pytest -q tests/test_fuzz.py
 """
+import copy
 import gzip
 import json
 import math
@@ -10,6 +11,7 @@ import random
 import string
 import struct
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,9 +41,10 @@ def junk(rng: random.Random, depth: int = 0):
     if k == "int":
         return rng.choice([0, -1, 1, 7, 2**31, -(2**63), 10**18, rng.randint(-1000, 1000)])
     if k == "float":
-        return rng.choice([0.0, -0.0, 1e-300, 1e300, 3.5, -91.0, 181.0, rng.uniform(-1e4, 1e4)])
+        return rng.choice([0.0, -0.0, 1e-300, 1e300, 3.5, -91.0, 181.0, rng.uniform(-1e4, 1e4), math.nan, math.inf])
     if k == "str":
-        return rng.choice(["", "x", "Warning", "Extreme", "../../etc/passwd", "1e3", "NaN", "null", rand_text(rng)])
+        return rng.choice(["", "x", "Warning", "Extreme", "../../etc/passwd", "1e3", "NaN", "null", rand_text(rng),
+                           "²²²²²²", "１２３４５６", "١٢٣٤٥٦", "é-é-é"])
     if k == "none":
         return None
     if k == "bool":
@@ -325,32 +328,24 @@ def _fill(rng, path: str) -> str:
     return re.sub(r"\{[^}]+\}", lambda m: quote(rng.choice(VALUES), safe="") or "x", path)
 
 
-def test_http_routes_never_500(monkeypatch):
+def test_http_routes_never_500(monkeypatch, fresh_db, no_limits):
+    # its own database: in a full run another test has already made the first admin, and this test used to
+    # skip itself there, which meant CI never fuzzed the routes at all
     from fastapi.routing import APIRoute
     from fastapi.testclient import TestClient
 
     from mammatus.app import create_app
-    from mammatus.db import get_db
 
     _offline(monkeypatch)
-    from mammatus import app as app_mod, auth as auth_mod
-    from mammatus.security import RateLimiter
-
-    for mod, name in [(app_mod, "api_limiter"), (app_mod, "anon_limiter"), (auth_mod, "login_ip_limiter"),
-                      (auth_mod, "login_user_limiter"), (auth_mod, "signup_limiter"), (auth_mod, "totp_limiter")]:
-        monkeypatch.setattr(mod, name, RateLimiter(10**9, 60))  # fuzz the handlers, not the limiters
     rng = random.Random(SEED)
     app = create_app()
     H = {"X-Mammatus": "1"}
     with TestClient(app, raise_server_exceptions=True) as admin, TestClient(app) as user, TestClient(app) as anon:
-        db = get_db()
-        if db.one("SELECT COUNT(*) n FROM users")["n"] == 0:
-            code = db.get_meta("setup_token")
-            assert admin.post("/api/auth/setup", json={"code": code, "username": "fuzzadmin", "password": "fuzz admin passphrase 1"}, headers=H).status_code == 200
-        else:
-            admin.post("/api/auth/login", json={"username": "fuzzadmin", "password": "fuzz admin passphrase 1"}, headers=H)
-        if admin.get("/api/auth/me").status_code != 200:
-            pytest.skip("could not sign in the fuzz admin (shared test database)")
+        db = fresh_db
+        code = db.get_meta("setup_token")
+        assert admin.post("/api/auth/setup", json={"code": code, "username": "fuzzadmin", "password": "fuzz admin passphrase 1"},
+                          headers=H).status_code == 200
+        assert admin.get("/api/auth/me").status_code == 200
         inv = admin.post("/api/admin/invites", json={"days": 1}, headers=H).json()["url"].split("#invite=")[1]
         user.post("/api/auth/register", json={"token": inv, "username": f"fuzz{rng.randrange(10**6)}", "password": "fuzz user passphrase 2"}, headers=H)
         admin.post("/api/points", json={"name": "Home", "lat": 35.6, "lon": -82.5}, headers=H)
@@ -379,7 +374,9 @@ def test_http_routes_never_500(monkeypatch):
             client = rng.choice([admin, user, anon])
             if path in ("/api/auth/logout",) or (path.startswith("/api/admin/users/") and method in ("DELETE", "PATCH")):
                 client = anon  # keep the signed-in fuzz clients alive
-            r = client.request(method, url, params=qs, json=body, headers=H)
+            # encoded here, not by httpx: its encoder refuses NaN/Infinity, which a hostile client can still send
+            r = client.request(method, url, params=qs, headers={**H, "Content-Type": "application/json"} if body is not None else H,
+                               content=json.dumps(body) if body is not None else None)
             statuses[r.status_code] = statuses.get(r.status_code, 0) + 1
             assert r.status_code < 500 or r.status_code in (502, 503, 504), f"{method} {url} {qs} {body!r} -> {r.status_code} {r.text[:300]}"
             if "json" in r.headers.get("content-type", ""):
@@ -389,3 +386,286 @@ def test_http_routes_never_500(monkeypatch):
             for p in ("/api/auth/state", "/api/auth/me", "/api/points", "/api/rules", "/api/notifications", "/api/push/devices"):
                 r = c.get(p)
                 assert r.status_code in (200, 401), f"{p} -> {r.status_code} {r.text[:200]}"
+
+
+# --------------------------------------------------------------------------- hostile upstreams
+
+def _upstream_template(url: str, params: dict, rng: random.Random, now: float):
+    """A realistic answer from the upstream service at ``url`` (before it is damaged)."""
+    from urllib.parse import urlparse
+
+    u, p = urlparse(url), params or {}
+    host, path = u.netloc, u.path
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()  # noqa: E731
+    if host == "api.weather.gov":
+        feature = {"id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1", "geometry": {"type": "Polygon", "coordinates": [
+            [[-82.6, 35.5], [-82.4, 35.5], [-82.4, 35.7], [-82.6, 35.5]]]}, "properties": {
+            "id": "urn:oid:2.49.0.1", "event": "Winter Storm Warning", "severity": "Severe", "status": "Actual",
+            "headline": "Winter Storm Warning", "ends": iso(now + 86400), "geocode": {"SAME": ["037021"]}}}
+        if path.endswith("/alerts/active"):
+            return {"type": "FeatureCollection", "features": [feature, copy.deepcopy(feature)]}
+        if path.startswith("/alerts/"):
+            return feature
+        if path.endswith("/products/types/COD"):
+            return {"@graph": [{"id": f"p{k}", "issuanceTime": iso(now - 3600 * k),
+                                "wmoCollectiveId": ["ASUS02", "FSUS02", "ASUS01"][k % 3]} for k in range(4)]}
+        return {"productText": BULLETIN}
+    if host == "realearth.ssec.wisc.edu":
+        if path.endswith("/api/times"):
+            return {p.get("products", "globalir"): ["20261219.%06d" % (k * 1000) for k in range(14)]}
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("LA", (256, 256), (rng.randrange(256), 255)).save(buf, "PNG")
+        return buf.getvalue()
+    if "open-meteo" in host:
+        if path.endswith("/v1/elevation"):
+            return {"elevation": [650.0]}
+        if path.endswith("/v1/search"):
+            return {"results": [{"name": "Asheville", "latitude": 35.6, "longitude": -82.5, "country_code": "US"}]}
+        if "minutely_15" in p:
+            return {"minutely_15": {"time": [int(now + 900 * k) for k in range(16)], "precipitation": [0.0] * 16}}
+        models = p.get("models", "").split(",")
+        h = {"time": [int(now - 21600 + 3600 * k) for k in range(30)]}
+        for v in p.get("hourly", "").split(","):
+            for m in (models if len(models) > 1 else [None]):
+                h[v if m is None else f"{v}_{m}"] = [round(rng.uniform(-5, 30), 1) for _ in range(30)]
+        return {"latitude": 35.6, "longitude": -82.5, "elevation": 650.0, "hourly": h}
+    if host == "aviationweather.gov":
+        return [{"icaoId": "KAVL", "name": "Asheville, NC", "lat": 35.43, "lon": -82.54, "obsTime": int(now),
+                 "clouds": [{"cover": "BKN", "base": 3500}], "elev": 652, "rawOb": "KAVL 191251Z BKN035"}]
+    if "elevation-tiles" in path:
+        from mammatus.data.terrain import encode_tile
+
+        return encode_tile(np.full((256, 256), rng.uniform(0, 2000), np.float32))
+    if p.get("list-type") == "2":
+        keys = "".join(f"<Contents><Key>{p.get('prefix', '')}MRMS_MergedReflectivityQCComposite_00.50_20261219-1{k}0000.grib2.gz"
+                       f"</Key><Size>500000</Size></Contents>" for k in range(4))
+        return f'<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>'.encode()
+    return gzip.compress(b"GRIB" + bytes(rng.randrange(256) for _ in range(64)) + b"7777")
+
+
+def _damage_json(rng: random.Random, obj):
+    """Structural damage: a value replaced, a key dropped, a list cut, a number turned into text."""
+    swaps = [None, "", "x", 0, -1, 1e308, True, [], {}, [[]], {"a": None}, "NaN", "2026-13-45T99:99:99", "9" * 40]
+    root = [obj]
+    for _ in range(rng.randint(1, 4)):
+        slots = []
+
+        def walk(c, depth=0):
+            items = c.items() if isinstance(c, dict) else enumerate(c) if isinstance(c, list) else ()
+            for k, v in list(items):
+                slots.append((c, k))
+                if isinstance(v, (dict, list)) and depth < 6:
+                    walk(v, depth + 1)
+
+        walk(root)
+        c, k = rng.choice(slots)
+        op = rng.random()
+        if op < 0.5 or c is root:
+            c[k] = copy.deepcopy(rng.choice(swaps))   # a fresh object each time (a shared one can end up inside itself)
+        elif op < 0.65 and isinstance(c, dict):
+            c.pop(k)
+        elif op < 0.8 and isinstance(c, list):
+            del c[k:]
+        elif op < 0.9:
+            c[k] = [c[k]]
+        elif isinstance(c[k], (int, float)) and not isinstance(c[k], bool):
+            c[k] = str(c[k])
+    return root[0]
+
+
+def test_routes_survive_hostile_upstreams(monkeypatch, fresh_db, no_limits):
+    """Every route that reads an upstream service gets damaged answers from it (wrong shapes, HTML error
+    pages, cut-off or garbled bodies, damaged images and GRIB) and must answer with a 4xx or 502-504."""
+    import shutil
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from mammatus.app import create_app
+    from mammatus.data import http, lightning, sky
+
+    rng = random.Random(SEED)
+    now = time.time()
+
+    async def fake_request(method, url, *, headers=None, params=None, retries=3, ok404=False, timeout=None):
+        roll = rng.random()
+        if roll < 0.04:
+            raise http.FetchError("simulated network error")
+        if roll < 0.07:
+            if ok404:
+                return None
+            raise http.FetchError("404 from upstream", 404)
+        val = _upstream_template(url, params or {}, rng, now)
+        r = rng.random()
+        if r < 0.08:
+            body = rng.choice([b"", b"<html><body>Service Unavailable</body></html>", b"{", b"null", b"\xff\xfe\x00"])
+        elif isinstance(val, (dict, list)):
+            body = json.dumps(rng.choice([None, 3, "x", []]) if r < 0.15 else _damage_json(rng, val)).encode()
+            if rng.random() < 0.06:
+                body = body[: rng.randrange(len(body) + 1)]
+        else:
+            body = mutate(rng, val) if rng.random() < 0.5 else val
+        return httpx.Response(200, content=body, request=httpx.Request(method, url, params=params))
+
+    monkeypatch.setattr(http, "request", fake_request)
+    monkeypatch.setattr(lightning, "request", fake_request)
+    routes = [("/api/alerts", {}), ("/api/alerts/detail", {"id": "urn:oid:2.49.0.1"}),
+              ("/api/alerts/point", {"lat": 35.6, "lon": -82.5}), ("/api/fronts", {}), ("/api/sat/globalir/times", {}),
+              ("/api/sat/globalir/20261219.120000.webp", {}), ("/api/radar/times", {}),
+              ("/api/radar/frame/20261219-120000", {}), ("/api/point/meteogram", {"lat": 35.6, "lon": -82.5}),
+              ("/api/point/sounding", {"lat": 35.6, "lon": -82.5}), ("/api/point/terrain", {"lat": 35.6, "lon": -82.5}),
+              ("/api/sky/estimated", {"lat": 35.6, "lon": -82.5, "t": int(now)}),
+              ("/api/sky/observed", {"lat": 35.6, "lon": -82.5}), ("/api/geocode", {"q": "Asheville"})]
+    H = {"X-Mammatus": "1"}
+    with TestClient(create_app(), raise_server_exceptions=True) as c:
+        assert c.post("/api/auth/setup", json={"code": fresh_db.get_meta("setup_token"), "username": "tester",
+                                               "password": "hostile upstream passphrase"}, headers=H).status_code == 200
+        svc = c.app.state.svc
+        for it in range(max(8, N // 10)):
+            # cold caches, so every round asks the upstreams again
+            svc.nws._all = None
+            svc.nws._points.clear()
+            svc.nws._details.clear()
+            svc.fronts._result, svc.fronts._at = None, 0.0
+            svc.fronts._products.clear()
+            svc.sat._times.clear()
+            svc.om._cache.clear()
+            sky._metar_cache.clear()
+            svc.radar._times, svc.radar._times_at = [], 0.0
+            for d in (svc.sat.root, svc.radar.root):
+                shutil.rmtree(d, ignore_errors=True)
+            todo = routes + ([("/api/sky/terrain", {"lat": 35.6, "lon": -82.5, "size": 512})] if it % 4 == 0 else [])
+            for path, params in todo:
+                r = c.get(path, params=params)
+                assert r.status_code < 500 or r.status_code in (502, 503, 504), f"{path} -> {r.status_code} {r.text[:200]}"
+                if "json" in r.headers.get("content-type", ""):
+                    r.json()
+            pid = c.post("/api/points", json={"name": "Home", "lat": 35.6, "lon": -82.5}, headers=H)
+            assert pid.status_code == 200, pid.text      # saving a point never depends on the elevation lookup
+            c.delete(f"/api/points/{pid.json()['id']}", headers=H)
+
+
+def _fake_grib(rng: np.random.Generator, var: str) -> bytes:
+    import eccodes
+
+    h = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    for k, v in [("Ni", 36), ("Nj", 19), ("latitudeOfFirstGridPointInDegrees", 90.0),
+                 ("longitudeOfFirstGridPointInDegrees", 0.0), ("latitudeOfLastGridPointInDegrees", -90.0),
+                 ("longitudeOfLastGridPointInDegrees", 350.0), ("iDirectionIncrementInDegrees", 10.0),
+                 ("jDirectionIncrementInDegrees", 10.0)]:
+        eccodes.codes_set(h, k, v)
+    vals = rng.normal(280.0, 10.0, 36 * 19)
+    if var in ("CRAIN", "CSNOW", "CFRZR", "CICEP"):
+        vals = (vals > 280).astype(float)
+    elif var in ("APCP", "PRATE", "CAPE", "TCDC", "VIS", "PWAT", "SNOD", "GUST"):
+        vals = np.abs(vals - 280.0)
+    eccodes.codes_set_values(h, vals)
+    msg = eccodes.codes_get_message(h)
+    eccodes.codes_release(h)
+    return msg
+
+
+def test_frames_survive_damaged_grib_and_indexes(monkeypatch, fresh_db, no_limits):
+    """A fake bucket serves real (small) GRIB2 messages and .idx files, then damages them the ways a
+    mirror or a half-replaced file can: offsets shifted, records duplicated or dropped, bytes flipped,
+    files cut short, ranges ignored. /api/frame must answer with a 4xx or 502, never crash (some cut-off
+    messages used to segfault ecCodes and take the whole server down)."""
+    import re as _re
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from mammatus.app import create_app
+    from mammatus.data import catalog, http
+    from mammatus.data.runs import RunInfo
+
+    rng = random.Random(SEED)
+    nprng = np.random.default_rng(SEED)
+    surface = [("TMP", "2 m above ground"), ("DPT", "2 m above ground"), ("RH", "2 m above ground"),
+               ("UGRD", "10 m above ground"), ("VGRD", "10 m above ground"), ("GUST", "surface"), ("PRMSL", "mean sea level"),
+               ("CRAIN", "surface"), ("CSNOW", "surface"), ("CFRZR", "surface"), ("CICEP", "surface"), ("PRATE", "surface"),
+               ("TCDC", "entire atmosphere"), ("REFC", "entire atmosphere"), ("CAPE", "surface"), ("PRES", "surface"),
+               ("HGT", "surface")] + [(v, f"{p} mb") for p in (1000, 925, 850, 700, 600, 500, 250) for v in ("TMP", "HGT", "UGRD", "VGRD")]
+    files = {}
+    for fhr in range(0, 7):
+        rows, parts, off = [], [], 0
+        when = "anl" if fhr == 0 else f"{fhr} hour fcst"
+        recs = [(v, lv, when) for v, lv in surface]
+        if fhr:
+            recs += [("APCP", "surface", f"0-{fhr} hour acc fcst"), ("APCP", "surface", f"{fhr - 1}-{fhr} hour acc fcst")]
+            recs += [(f, "surface", f"{fhr - 1}-{fhr} hour ave fcst") for f in ("CSNOW", "CFRZR")]
+        for n, (v, lv, t) in enumerate(recs, 1):
+            m = _fake_grib(nprng, v)
+            rows.append(f"{n}:{off}:d=2026121812:{v}:{lv}:{t}:")
+            parts.append(m)
+            off += len(m)
+        files[fhr] = ("\n".join(rows) + "\n", b"".join(parts))
+    damage = {"idx": 0.0, "bytes": 0.0, "short": 0.0, "ignore_range": 0.0}
+
+    def hurt_idx(text):
+        lines = text.splitlines()
+        for _ in range(rng.randint(1, 4)):
+            k = rng.randrange(len(lines))
+            p = lines[k].split(":")
+            op = rng.random()
+            if op < 0.3:
+                p[1] = str(max(0, int(p[1]) + rng.choice([-1, 1, -100, 100, 5000, -5000])))
+                lines[k] = ":".join(p)
+            elif op < 0.5:
+                lines.insert(k, lines[k])
+            elif op < 0.7:
+                del lines[k]
+            else:
+                lines[k] = lines[k][: rng.randrange(len(lines[k]) + 1)]
+        return "\n".join(lines) + "\n"
+
+    async def fake_request(method, url, *, headers=None, params=None, retries=3, ok404=False, timeout=None):
+        m = _re.search(r"f(\d{2,3})(\.idx)?$", url)
+        if not m or int(m.group(1)) not in files:
+            if ok404:
+                return None
+            raise http.FetchError("404", 404)
+        text, blob = files[int(m.group(1))]
+        if m.group(2):
+            body = (hurt_idx(text) if rng.random() < damage["idx"] else text).encode()
+            return httpx.Response(200, content=body, request=httpx.Request(method, url))
+        data = mutate(rng, blob) if rng.random() < damage["bytes"] else blob
+        r = _re.match(r"bytes=(\d+)-(\d*)", (headers or {}).get("Range", ""))
+        if r and rng.random() >= damage["ignore_range"]:
+            a, b = int(r.group(1)), int(r.group(2)) if r.group(2) else len(data) - 1
+            if a >= len(data):
+                raise http.FetchError("416 from bucket", 416)
+            piece = data[a:b + 1]
+            if rng.random() < damage["short"]:
+                piece = piece[: rng.randrange(len(piece) + 1)]
+            return httpx.Response(206, content=piece, request=httpx.Request(method, url))
+        return httpx.Response(200, content=data, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(http, "request", fake_request)
+    H = {"X-Mammatus": "1"}
+    with TestClient(create_app(), raise_server_exceptions=True) as c:
+        assert c.post("/api/auth/setup", json={"code": fresh_db.get_meta("setup_token"), "username": "tester",
+                                               "password": "damaged mirrors passphrase"}, headers=H).status_code == 200
+        svc = c.app.state.svc
+        svc.runs._runs["gfs"] = [RunInfo("gfs", "2026121812", list(range(0, 7)), True)]
+        variables = [v for v, var in catalog.VARS.items() if "gfs" in var.recipes]
+        statuses = {}
+        for it in range(max(40, N // 2)):
+            damage.update(idx=0.0, bytes=0.0, short=0.0, ignore_range=0.0)
+            damage[["idx", "bytes", "short", "ignore_range", "none"][it % 5]] = 0.6 if it % 5 < 4 else 0.0
+            svc.frames._idx.clear()
+            svc.frames._values.clear()
+            svc.frames._values_bytes = 0
+            svc.frames.model_grids.clear()
+            import shutil
+
+            shutil.rmtree(svc.frames.frames_root, ignore_errors=True)
+            var, fhr = rng.choice(variables), rng.randrange(0, 7)
+            r = c.get(f"/api/frame/gfs/2026121812/{var}/{fhr}", params={"lod": rng.choice([0, 1, 2])})
+            statuses[r.status_code] = statuses.get(r.status_code, 0) + 1
+            assert r.status_code < 500 or r.status_code in (502, 503, 504), f"{var} f{fhr} -> {r.status_code} {r.text[:200]}"
+        assert statuses.get(200, 0) > 0, statuses   # the undamaged rounds really produce frames

@@ -246,7 +246,11 @@ with synthetic models, radar, satellite, lightning, fronts and warnings (sign in
 tiles (the one part of the demo that then needs the network).
 
 Fuzzing: `MAMMATUS_FUZZ=20000 pytest tests/test_fuzz.py` runs the parser, rule-engine and API fuzzers
-deeper (`MAMMATUS_FUZZ_SEED` picks the seed), and `python tools/fuzz_ui.py --runs 5` drives random
+deeper (`MAMMATUS_FUZZ_SEED` picks the seed). Two of them play a hostile upstream: one answers every
+route's NOAA, ECMWF, Open-Meteo, NWS, RealEarth and aviationweather requests with damaged JSON, XML,
+images and HTML error pages, the other serves real GRIB2 messages and indexes from a fake bucket and then
+cuts, shifts and garbles them; every route must answer with a 4xx or a 502, never a crash.
+`python tools/fuzz_ui.py --runs 5` drives random
 desktop and mobile sessions against the demo server with Playwright, checking that the map keeps
 rendering, gestures still reach the map and nothing throws.
 

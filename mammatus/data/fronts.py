@@ -178,21 +178,39 @@ class FrontsService:
         pid = item["id"]
         if pid not in self._products:
             data = await get_json(f"{API}/products/{pid}", headers={"Accept": "application/ld+json"})
-            issued = datetime.fromisoformat(item["issuanceTime"]).astimezone(UTC)
-            sets = parse_bulletin((data or {}).get("productText") or "", issued)
+            text = data.get("productText") if isinstance(data, dict) else None
+            sets = parse_bulletin(text if isinstance(text, str) else "", item["issued"])
             for s in sets:
-                s["issued"] = issued
+                s["issued"] = item["issued"]
             self._products[pid] = sets
             if len(self._products) > 80:
                 for k in list(self._products)[:40]:
                     self._products.pop(k, None)
         return self._products[pid]
 
+    @staticmethod
+    def _listing(data) -> list[dict]:
+        """The product list, newest first; entries without a usable id or issuance time are skipped."""
+        graph = data.get("@graph") if isinstance(data, dict) else None
+        out = []
+        for p in graph if isinstance(graph, list) else ():
+            if not isinstance(p, dict) or not isinstance(p.get("id"), str) or not re.fullmatch(r"[\w-]{1,80}", p["id"]):
+                continue
+            try:
+                issued = datetime.fromisoformat(p["issuanceTime"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if issued.tzinfo is None:
+                issued = issued.replace(tzinfo=UTC)
+            out.append({**p, "issued": issued.astimezone(UTC)})
+        out.sort(key=lambda p: p["issued"], reverse=True)
+        return out
+
     async def _refresh(self) -> None:
         data = await get_json(f"{API}/products/types/COD", headers={"Accept": "application/ld+json"})
-        graph = sorted((data or {}).get("@graph", []), key=lambda p: p.get("issuanceTime", ""), reverse=True)
+        graph = self._listing(data)
         now = datetime.now(UTC)
-        recent = [p for p in graph if datetime.fromisoformat(p["issuanceTime"]) > now - timedelta(hours=14)]
+        recent = [p for p in graph if p["issued"] > now - timedelta(hours=14)]
         analyses = [p for p in recent if p.get("wmoCollectiveId") == "ASUS02"]
         if not analyses:
             analyses = [p for p in recent if p.get("wmoCollectiveId") == "ASUS01"]

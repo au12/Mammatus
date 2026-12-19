@@ -10,6 +10,7 @@ screens download about a quarter of the bytes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import logging
@@ -40,6 +41,10 @@ log = logging.getLogger("mammatus.frames")
 MAGIC = b"MMF1"
 _ECCODES_LOCK = threading.Lock()
 _PARALLEL_DECODE: bool | None = None
+
+
+class Unreadable(FetchError):
+    """A source sent bytes that don't decode (a cut-off file, or an index that no longer matches it)."""
 
 
 def parallel_decode() -> bool:
@@ -174,6 +179,11 @@ def lod_grid(spec: dict, factor: int, shift: float) -> dict:
 # --------------------------------------------------------------------------- disk cache
 
 class DiskCache:
+    # What this cache writes and trims. The Sky view, terrain and lightning keep their own folders under
+    # the same root, each with its own cap: counting them here squeezed the frames out (MAMMATUS_CACHE_GB
+    # is the frame cache's cap).
+    OWN = ("frames", "radar", "sat")
+
     def __init__(self, root: Path, cap_bytes: int):
         self.root = root
         self.cap = cap_bytes
@@ -182,7 +192,7 @@ class DiskCache:
 
     def scan(self) -> int:
         total = 0
-        for dirpath, _, files in os.walk(self.root):
+        for dirpath, _, files in (w for sub in self.OWN for w in os.walk(self.root / sub)):
             for f in files:
                 try:
                     total += os.path.getsize(os.path.join(dirpath, f))
@@ -293,6 +303,14 @@ class RunContext:
     async def records(self, product: str, fhr: int) -> tuple[list[Record], list[str]]:
         return await self.service.records(self.model, product, self.run_dt, fhr)
 
+    async def decode(self, product: str, fhr: int, urls: list[str], recs: list[Record]) -> list[Decoded]:
+        try:
+            return await self.service.fetch_decode(urls, recs)
+        except Unreadable:
+            # the cached index may describe an older copy of the file: read it again next time
+            self.service.forget_index(self.model.id, product, self.run_dt, fhr)
+            raise
+
     async def get(self, sel, fhr: int) -> Decoded:
         return (await self.get_many([sel], fhr))[0]
 
@@ -314,7 +332,7 @@ class RunContext:
                 if rec is None:
                     raise NotAvailable(f"{_sel_name(sels[i])} is not in {self.model.short} f{fhr:03d}")
                 picks.append(rec)
-            decoded = await self.service.fetch_decode(url, picks)
+            decoded = await self.decode(product, fhr, url, picks)
             for i, d in zip(idxs, decoded):
                 self._memo[(sels[i], fhr)] = d
                 out[i] = d
@@ -335,21 +353,22 @@ class RunContext:
                 return top.values * factor, top.grid
             low = await self.get(sel, a)
             return (top.values - low.values) * factor, top.grid
-        records, url = await self.records(self._product(sel), b)
+        product = self._product(sel)
+        records, url = await self.records(product, b)
         cands = interval_records(records, sel, b)
         if not cands:
             raise NotAvailable(f"{_sel_name(sel)} accumulation missing at f{b:03d}")
         le = [r for r in cands if r.t0 <= a]
         if le:
             rec = max(le, key=lambda r: r.t0)
-            d = (await self.service.fetch_decode(url, [rec]))[0]
+            d = (await self.decode(product, b, url, [rec]))[0]
             vals = d.values * (rec.t1 - rec.t0 if rec.tkind == "ave" else 1.0)
             if rec.t0 == a:
                 return vals, d.grid
             sub, _ = await self.integral(sel, rec.t0, a)
             return vals - sub, d.grid
         rec = min(cands, key=lambda r: r.t0)
-        d = (await self.service.fetch_decode(url, [rec]))[0]
+        d = (await self.decode(product, b, url, [rec]))[0]
         vals = d.values * (rec.t1 - rec.t0 if rec.tkind == "ave" else 1.0)
         head, _ = await self.integral(sel, a, rec.t0)
         return head + vals, d.grid
@@ -459,28 +478,34 @@ class FrameService:
                 raise last
             raise NotAvailable(f"{model.short} {product} f{fhr:03d} is not published yet")
 
+    def forget_index(self, model_id: str, product: str, run_dt: datetime, fhr: int) -> None:
+        self._idx.pop((model_id, product, run_dt, fhr), None)
+
     async def fetch_decode(self, urls: list[str] | str, recs: list[Record]) -> list[Decoded]:
+        """Fetch and decode messages, trying the next mirror when one fails or sends bytes that don't decode."""
         urls = [urls] if isinstance(urls, str) else urls
-        blobs = None
         last: Exception | None = None
+        loop = asyncio.get_running_loop()
         for url in urls:
+            host = url.split("/")[2] if url.count("/") >= 2 else url
             try:
                 blobs = await fetch_ranges(url, [(r.start, r.end) for r in recs])
-                break
             except FetchError as exc:
                 last = exc
-                log.info("fetch from %s failed (%s); trying next mirror", url.split("/")[2], exc)
-        if blobs is None:
-            raise last or FetchError("no mirror available")
-        self.stats["bytes_downloaded"] += sum(len(b) for b in blobs)
-        loop = asyncio.get_running_loop()
-        out = []
-        for blob in blobs:
-            d = await loop.run_in_executor(self.pool, _decode_locked, blob)
-            grid = register_grid(d.grid)
-            d.grid = grid
-            out.append(d)
-        return out
+                log.info("fetch from %s failed (%s); trying next mirror", host, exc)
+                continue
+            self.stats["bytes_downloaded"] += sum(len(b) for b in blobs)
+            try:
+                out = []
+                for blob in blobs:
+                    d = await loop.run_in_executor(self.pool, _decode_locked, blob)
+                    d.grid = register_grid(d.grid)
+                    out.append(d)
+                return out
+            except Exception as exc:  # noqa: BLE001 - whatever ecCodes says, the bytes from this mirror are bad
+                last = Unreadable(f"unreadable GRIB data from {host}: {exc}", 502)
+                log.warning("%s", last)
+        raise last or FetchError("no mirror available")
 
     # -- paths ----------------------------------------------------------------
     def frame_path(self, model: str, run: str, var: str, fhr: int, lod: int) -> Path:
@@ -528,7 +553,10 @@ class FrameService:
         ctx = RunContext(self, model, run, var_id)
         if var.static and ctx.steps:
             fhr = ctx.steps[0]
-        async with self.compute_sem:
+        # Composite recipes (running totals) only add up other frames, whose own computations take the
+        # permits; holding one here while they wait would deadlock once a few totals run at the same time.
+        gate = contextlib.nullcontext() if getattr(recipe, "composite", False) else self.compute_sem
+        async with gate:
             t0 = time.perf_counter()
             result: Result = await recipe.compute(ctx, fhr)
         self.model_grids.setdefault(model_id, result.grid)

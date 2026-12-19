@@ -171,8 +171,10 @@ async def sat_image(product: str, stamp: str, request: Request, user: CurrentUse
     return FileResponse(path, media_type="image/webp", headers={"Cache-Control": IMMUTABLE})
 
 
+# The lightning routes are async on purpose: they wake the ingest loop (an asyncio.Event) and read state
+# that loop changes, which is only safe on the event loop's own thread (a plain def runs on a worker thread).
 @router.get("/lightning/status")
-def lightning_status(request: Request, user: CurrentUser = Depends(require_user)):
+async def lightning_status(request: Request, user: CurrentUser = Depends(require_user)):
     s = svc(request).lightning
     if not s.enabled:
         return JSONResponse({"enabled": False}, headers={"Cache-Control": "no-store"})
@@ -180,8 +182,8 @@ def lightning_status(request: Request, user: CurrentUser = Depends(require_user)
 
 
 @router.get("/lightning/chunk/{t0}")
-def lightning_chunk(t0: int, request: Request, after: float | None = Query(None),
-                    user: CurrentUser = Depends(require_user)):
+async def lightning_chunk(t0: int, request: Request, after: float | None = Query(None),
+                          user: CurrentUser = Depends(require_user)):
     s = svc(request).lightning
     if not s.enabled:
         raise HTTPException(404, "Lightning is turned off on this server")
@@ -599,9 +601,11 @@ async def push_test(request: Request, user: CurrentUser = Depends(require_user))
 @router.get("/events")
 async def events(request: Request, user: CurrentUser = Depends(require_user)):
     hub = svc(request).events
-    q = hub.subscribe(user.id)
 
     async def stream():
+        # subscribe here, not before the response starts: a client gone before the first byte never
+        # runs this generator, and a queue subscribed outside it would stay in the hub for good
+        q = hub.subscribe(user.id)
         try:
             yield "retry: 15000\n\n"
             while True:
@@ -759,14 +763,23 @@ def admin_system(request: Request, admin: CurrentUser = Depends(require_admin)):
 
 
 @router.post("/admin/cache/clear")
-def admin_cache_clear(request: Request, admin: CurrentUser = Depends(require_admin)):
+async def admin_cache_clear(request: Request, admin: CurrentUser = Depends(require_admin)):
     s = svc(request)
     root = s.frames.cache.root
-    for sub in ("frames", "radar", "sat"):
-        shutil.rmtree(root / sub, ignore_errors=True)
-    s.sky.clear()
-    s.terrain.clear()
-    s.frames.cache.scan()
+    loop = asyncio.get_running_loop()
+    # the in-memory caches belong to the event loop's thread; only the disk work goes to a worker
+    s.sky._blocks.clear()
+    s.sky._out.clear()
+    s.terrain._out.clear()
+
+    def wipe() -> None:
+        for sub in ("frames", "radar", "sat"):
+            shutil.rmtree(root / sub, ignore_errors=True)
+        shutil.rmtree(s.sky.root, ignore_errors=True)
+        shutil.rmtree(s.terrain.root, ignore_errors=True)
+        s.frames.cache.scan()
+
+    await loop.run_in_executor(None, wipe)
     get_db().audit("cache_cleared", user_id=admin.id, ip=request.state.client_ip)
     return {"ok": True}
 

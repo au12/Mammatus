@@ -52,7 +52,11 @@ class SatelliteService:
         if hit and time.time() - hit[0] < 300:
             return hit[1][-count:]
         data = await get_json(f"{BASE}/api/times", params={"products": product})
-        stamps = sorted((data or {}).get(product, []))
+        listed = data.get(product, []) if isinstance(data, dict) else None
+        if not isinstance(listed, list):
+            raise FetchError("unexpected response from RealEarth", 502)
+        # only stamps the image route accepts (YYYYMMDD.HHMMSS)
+        stamps = sorted({s for s in listed if isinstance(s, str) and re.fullmatch(r"\d{8}\.\d{6}", s)})
         self._times[product] = (time.time(), stamps)
         return stamps[-count:]
 

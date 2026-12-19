@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from typing import Any
 
@@ -35,6 +36,30 @@ SURFACE_VARS = ["temperature_2m", "dew_point_2m", "surface_pressure", "wind_spee
 
 class RateLimited(FetchError):
     pass
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _num(v) -> float | None:
+    """A finite number from upstream JSON, or None."""
+    return float(v) if _is_num(v) else None
+
+
+def _hourly(data) -> dict:
+    h = data.get("hourly") if isinstance(data, dict) else None
+    return h if isinstance(h, dict) else {}
+
+
+def _series(h: dict, name: str, model: str) -> list:
+    """One hourly column (plain or model-suffixed); anything but a finite number becomes None."""
+    arr = h.get(name)
+    if not isinstance(arr, list) or not arr:
+        arr = h.get(f"{name}_{model}")
+    if not isinstance(arr, list):
+        return []
+    return [x if _is_num(x) else None for x in arr]
 
 
 class OpenMeteo:
@@ -73,8 +98,11 @@ class OpenMeteo:
                     raise RateLimited("Open-Meteo rate limit reached. Try again later, or point Mammatus at a self-hosted Open-Meteo.", 429) from exc
                 raise
             self.calls += 1
-            if isinstance(data, dict) and data.get("error"):
-                raise FetchError(data.get("reason") or "Open-Meteo error", 400)
+            if not isinstance(data, dict):
+                raise FetchError("unexpected response from Open-Meteo", 502)
+            if data.get("error"):
+                reason = data.get("reason")
+                raise FetchError(reason if isinstance(reason, str) and reason else "Open-Meteo error", 400)
             self._cache[key] = (time.time(), data)
             if len(self._cache) > 600:
                 for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:300]:
@@ -102,17 +130,17 @@ class OpenMeteo:
             "forecast_days": str(days), "past_hours": "3", "wind_speed_unit": "ms",
         }
         data = await self._get("/v1/forecast", params, ttl=900)
-        h = data.get("hourly") or {}
+        h = _hourly(data)
 
         def col(name: str) -> list:
-            return h.get(name) or h.get(f"{name}_{model}") or []
+            return _series(h, name, model)
 
         levels = {}
         for p in LEVELS:
             levels[str(p)] = {v: col(f"{v}_{p}hPa") for v in LEVEL_VARS}
         return {
-            "lat": data.get("latitude"), "lon": data.get("longitude"), "elevation": data.get("elevation"),
-            "model": model, "time": h.get("time", []), "levels": levels,
+            "lat": _num(data.get("latitude")), "lon": _num(data.get("longitude")), "elevation": _num(data.get("elevation")),
+            "model": model, "time": col("time"), "levels": levels,
             "surface": {v: col(v) for v in SURFACE_VARS},
         }
 
@@ -129,14 +157,14 @@ class OpenMeteo:
             "forecast_days": str(days), "past_hours": "6", "wind_speed_unit": "ms",
         }
         data = await self._get("/v1/forecast", params, ttl=1800)
-        h = data.get("hourly") or {}
+        h = _hourly(data)
 
         def col(name: str) -> list:
-            return h.get(name) or h.get(f"{name}_{model}") or []
+            return _series(h, name, model)
 
         return {
-            "lat": data.get("latitude"), "lon": data.get("longitude"), "elevation": data.get("elevation"),
-            "model": model, "time": h.get("time", []), "plevels": [str(p) for p in SKY_LEVELS],
+            "lat": _num(data.get("latitude")), "lon": _num(data.get("longitude")), "elevation": _num(data.get("elevation")),
+            "model": model, "time": col("time"), "plevels": [str(p) for p in SKY_LEVELS],
             "levels": {str(p): {v: col(f"{v}_{p}hPa") for v in SKY_LEVEL_VARS} for p in SKY_LEVELS},
             "surface": {v: col(v) for v in SKY_SURFACE_VARS},
         }
@@ -151,20 +179,28 @@ class OpenMeteo:
     async def elevation(self, lat: float, lon: float) -> float | None:
         try:
             data = await self._get("/v1/elevation", {"latitude": f"{lat:.4f}", "longitude": f"{lon:.4f}"}, ttl=86400)
-            vals = (data or {}).get("elevation") or []
-            return float(vals[0]) if vals else None
         except FetchError:
             return None
+        vals = data.get("elevation")
+        v = vals[0] if isinstance(vals, list) and vals else None
+        return _num(v) if _num(v) is not None and -500 <= v <= 9000 else None
 
     async def search(self, name: str, count: int = 8) -> list[dict]:
         data = await self._get("/v1/search", {"name": name, "count": str(count), "language": "en", "format": "json"},
                                ttl=3600, base=self.geocode_base)
+        results = data.get("results")
+        text = lambda v: v if isinstance(v, str) else None  # noqa: E731
         out = []
-        for r in (data or {}).get("results", []) or []:
+        for r in results if isinstance(results, list) else ():
+            if not isinstance(r, dict):
+                continue
+            lat, lon = _num(r.get("latitude")), _num(r.get("longitude"))
+            if lat is None or lon is None or abs(lat) > 90 or abs(lon) > 180:
+                continue  # a result the map can't fly to
             out.append({
-                "name": r.get("name"), "admin1": r.get("admin1"), "country": r.get("country_code"),
-                "lat": r.get("latitude"), "lon": r.get("longitude"), "elevation": r.get("elevation"),
-                "population": r.get("population"),
+                "name": text(r.get("name")) or f"{lat:.2f}, {lon:.2f}", "admin1": text(r.get("admin1")),
+                "country": text(r.get("country_code")), "lat": lat, "lon": lon, "elevation": _num(r.get("elevation")),
+                "population": _num(r.get("population")),
             })
         return out
 
@@ -184,11 +220,11 @@ def normalize_multi(data: dict, models: list[str], variables: list[str]) -> dict
             if arr is None and len(models) == 1:
                 arr = h.get(v)
             if isinstance(arr, list):
-                series[v] = arr
+                series[v] = [x if _is_num(x) else None for x in arr]
         if any(any(x is not None for x in arr) for arr in series.values()):
             out_models[m] = series
     times = h.get("time")
     return {
-        "lat": data.get("latitude"), "lon": data.get("longitude"),
-        "elevation": data.get("elevation"), "time": times if isinstance(times, list) else [], "models": out_models,
+        "lat": _num(data.get("latitude")), "lon": _num(data.get("longitude")), "elevation": _num(data.get("elevation")),
+        "time": [t if _is_num(t) else None for t in times] if isinstance(times, list) else [], "models": out_models,
     }

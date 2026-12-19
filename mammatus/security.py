@@ -15,6 +15,7 @@ import ipaddress
 import secrets
 import struct
 import time
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
 
@@ -116,10 +117,18 @@ def totp_code(secret_b32: str, at: float | None = None, step: int = 30) -> str:
     return _hotp(secret_b32, int((at or time.time()) // step))
 
 
+def code_digits(code: str | None) -> str:
+    """The decimal digits typed, as ASCII: full-width and other scripts' digits count, separators don't.
+
+    (str.isdigit() also passes characters like '²' that are not decimal digits, and comparing a code
+    with any non-ASCII character in it raises instead of failing.)"""
+    return "".join(str(unicodedata.decimal(ch)) for ch in (code or "") if ch.isdecimal())
+
+
 def totp_verify(secret_b32: str, code: str, last_counter: int = 0, window: int = 1, step: int = 30) -> int | None:
     """Verify a code; returns the matched counter (to prevent replay) or None."""
-    code = "".join(ch for ch in (code or "") if ch.isdigit())
-    if len(code) != 6:
+    code = code_digits(code)
+    if len(code) != 6 or not secret_b32:
         return None
     now_counter = int(time.time() // step)
     for delta in range(-window, window + 1):

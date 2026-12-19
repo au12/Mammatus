@@ -17,10 +17,12 @@ import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from .data.http import FetchError, get_client
 from .data.nws import SEVERITY_RANK
 from .db import get_db
-from .webpush import PushGone, VapidKeys, send_push
+from .webpush import PushGone, PushUnavailable, VapidKeys, send_push
 
 log = logging.getLogger("mammatus.alerts")
 
@@ -103,6 +105,26 @@ def clean_rule_params(kind: str, params) -> dict:
     return out
 
 
+def _quarter_hours(data, now: float) -> list[tuple[float, float, float]]:
+    """(time, precipitation, snowfall) for each 15-minute slot from 15 minutes ago on.
+
+    An unexpected value skips that slot (or yields nothing), never raises: one odd answer for one
+    point must not stop the check for every rule after it."""
+    m = data.get("minutely_15") if isinstance(data, dict) else None
+    if not isinstance(m, dict):
+        return []
+    col = lambda name: m.get(name) if isinstance(m.get(name), list) else []  # noqa: E731
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None  # noqa: E731
+    times, precip, snow = col("time"), col("precipitation"), col("snowfall")
+    out = []
+    for i, t in enumerate(times):
+        t = num(t)
+        if t is None or t < now - 900 or i >= len(precip):
+            continue
+        out.append((t, num(precip[i]) or 0.0, (num(snow[i]) if i < len(snow) else None) or 0.0))
+    return out
+
+
 def push_endpoint_allowed(endpoint: str) -> bool:
     from urllib.parse import urlparse
 
@@ -149,6 +171,10 @@ class Notifier:
             except PushGone:
                 db.execute("DELETE FROM push_subs WHERE id=?", (s["id"],))
                 log.info("removed expired push subscription %s", s["id"])
+            except (PushUnavailable, httpx.TransportError) as exc:
+                # the push service (or the network) is down, not this subscription: never count it toward
+                # removal, or an outage that spans ten alerts would silently unsubscribe every device
+                log.warning("push to subscription %s not delivered: %s", s["id"], exc)
             except Exception as exc:
                 db.execute("UPDATE push_subs SET fail_count=fail_count+1 WHERE id=?", (s["id"],))
                 db.execute("DELETE FROM push_subs WHERE id=? AND fail_count>=10", (s["id"],))
@@ -333,9 +359,7 @@ class RulesEngine:
                 data = await self.om.minutely(r["lat"], r["lon"])
             except FetchError:
                 continue
-            m = (data or {}).get("minutely_15") or {}
-            times, precip, snow = m.get("time") or [], m.get("precipitation") or [], m.get("snowfall") or []
-            slots = [(t, p or 0, (snow[i] if i < len(snow) else 0) or 0) for i, (t, p) in enumerate(zip(times, precip)) if t >= now - 900]
+            slots = _quarter_hours(data, now)
             if len(slots) < 3:
                 continue
             dry_now = slots[0][1] < 0.05

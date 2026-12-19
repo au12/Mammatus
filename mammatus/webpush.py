@@ -102,6 +102,10 @@ class PushGone(Exception):
     """The subscription is expired or unsubscribed (HTTP 404/410)."""
 
 
+class PushUnavailable(Exception):
+    """The push service is overloaded or down (HTTP 429/5xx): says nothing about the subscription."""
+
+
 async def send_push(
     client: httpx.AsyncClient,
     vapid: VapidKeys,
@@ -132,5 +136,7 @@ async def send_push(
     resp = await client.post(endpoint, content=body, headers=headers, timeout=20)
     if resp.status_code in (404, 410):
         raise PushGone(resp.status_code)
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise PushUnavailable(f"push service returned {resp.status_code}")
     if resp.status_code >= 400:
         raise RuntimeError(f"push service returned {resp.status_code}: {resp.text[:200]}")

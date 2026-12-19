@@ -1,5 +1,58 @@
 # Changelog
 
+## 1.6.4 — 2026-12-19
+
+Fixes for bugs found by fuzzing the whole app: one could freeze every map layer until a restart, one could
+crash the server outright, and an invite link could make more than one account.
+
+### Fixes
+- **Snowfall could freeze the map for everyone.** A snowfall or freezing-rain total kept one of the server's
+  six compute slots while it waited for the hour-by-hour pieces it adds up, and those pieces needed slots too.
+  Six totals at once (two people animating snowfall was enough; one person with `MAMMATUS_DECODE_WORKERS=1`)
+  took every slot and waited forever, and from then on no new map frame of any layer could be made until the
+  container restarted. Totals no longer hold a slot.
+- **A cut-off GRIB message could crash the server.** ecCodes segfaults on some truncated messages, taking the
+  whole process down. Every message's framing (lengths, sections, end marker) is now checked before ecCodes
+  sees it, for model frames, the Sky view and radar.
+- **Damaged model data is a 502, and the next mirror is tried.** Bytes that don't decode used to be a server
+  error on every retry. Now the next mirror (AWS → Google → NOMADS/ECMWF) is tried, and a cached index that no
+  longer matches its file is read again next time.
+- **An invite link made one account per simultaneous sign-up.** Four sign-ups sent at once from one link made
+  four accounts (admin invites included). The link is now claimed in one step before the password is hashed;
+  reset links and the first-run setup code work the same way. Two sign-ups for one username gave a server
+  error; the second is now told the name is taken.
+- **The 256 KB request limit is enforced for chunked uploads.** It was checked only against Content-Length,
+  so a chunked request, even from someone not signed in, could make the server hold any amount in memory.
+- **Two-factor codes typed with full-width digits** (some phone keyboards) caused a server error; they're now
+  read as the digits they are. Turning two-factor on before setting it up accepted a code anyone could compute
+  (from an empty key) and showed two-factor as on; it now asks you to set it up first. A non-ASCII setup code
+  was a server error instead of "wrong code".
+- **Preferences that couldn't be read back locked an account out.** Saving preferences with NaN, or nested
+  about a thousand deep (2 KB), was accepted and then made every page load fail for that account. They're now
+  refused, and any already stored read back as none.
+- **Change password and turn off two-factor are rate-limited** (10 tries per 15 minutes). A stolen session
+  could guess the password there without limit, and each guess cost a tenth of a second of CPU.
+- **Upstream hiccups no longer cause server errors.** An HTML error page, a cut-off body or an unexpected
+  shape from NWS, Open-Meteo, RealEarth, aviationweather.gov, WPC or a bucket listing now gives a 502 (or just
+  skips the bad entry), instead of a 500. Saving a point no longer fails when the elevation lookup misbehaves,
+  and the precipitation-soon alert check no longer stops for everyone after one odd answer.
+- **A push service outage no longer unsubscribes devices.** Network errors and 429/5xx answers from the push
+  service counted toward a subscription's ten strikes, so an outage spanning ten alerts silently removed every
+  device. Only answers that mean the subscription itself is broken count now.
+- **The frame cache cap counted the Sky view's and terrain's caches** (and lightning's), so model runs were
+  deleted to make room for caches that have their own caps. `MAMMATUS_CACHE_GB` now covers frames, radar and
+  satellite only, as documented.
+- The lightning routes ran on a worker thread and woke the ingest loop from there, which asyncio doesn't allow;
+  they now run on the event loop. A live-events connection dropped before its first byte no longer leaves a
+  subscriber behind, and clearing the cache no longer touches the Sky view's memory from another thread.
+
+### Tests
+- New fuzzers in the suite play a hostile upstream: damaged JSON, XML, images and HTML from every service a
+  route reads, and real GRIB2 messages and indexes served from a fake bucket and then cut, shifted and garbled.
+- The API route fuzzer now runs in the full suite. It skipped itself whenever another test had already made
+  the first admin, which meant CI never ran it.
+- A regression test for each bug above; each fails on 1.6.3.
+
 ## 1.6.3 — 2026-12-02
 
 The Milky Way behind the globe, at the right scale.

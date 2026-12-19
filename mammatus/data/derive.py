@@ -34,6 +34,10 @@ class NotAvailable(Exception):
 class Recipe:
     kind = "scalar"
     method: str | None = None
+    # A composite recipe is built from other frames (it waits on their computations). It must not hold
+    # one of the frame service's compute permits while it waits, or a handful of them at once take every
+    # permit and wait forever on parts that can never start.
+    composite = False
 
     async def compute(self, ctx, fhr: int) -> Result:  # pragma: no cover - interface
         raise NotImplementedError
@@ -284,6 +288,8 @@ class SnowIncECMWF(Recipe):
 
 class Cumulative(Recipe):
     """Running total of an increment variable, built on cached earlier totals."""
+
+    composite = True
 
     def __init__(self, inc_var: str, method: str):
         self.inc_var, self.method = inc_var, method

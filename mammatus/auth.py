@@ -16,6 +16,7 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
 import time
 from dataclasses import dataclass
 
@@ -37,7 +38,43 @@ login_ip_limiter = RateLimiter(20, 300)
 login_user_limiter = RateLimiter(8, 900)
 signup_limiter = RateLimiter(10, 3600)
 totp_limiter = RateLimiter(6, 300)
+# password checks behind a session (change password, turn off two-factor): a stolen cookie must not
+# become unlimited password guesses, and each guess is ~0.1 s of scrypt
+reauth_limiter = RateLimiter(10, 900)
+PREFS_MAX_BYTES = 8000
+PREFS_MAX_DEPTH = 8
 _mfa_tickets: dict[str, tuple[int, float, int]] = {}  # digest -> (user_id, expires, attempts)
+
+
+def json_depth(obj, limit: int = PREFS_MAX_DEPTH) -> int:
+    """How deeply ``obj`` nests (a scalar is 1), counting no further than limit + 1. Iterative, so a
+    pathological value can't exhaust the stack."""
+    deepest, stack = 0, [(obj, 1)]
+    while stack:
+        o, d = stack.pop()
+        deepest = max(deepest, d)
+        if d > limit:
+            break
+        if isinstance(o, dict):
+            stack.extend((v, d + 1) for v in o.values())
+        elif isinstance(o, list):
+            stack.extend((v, d + 1) for v in o)
+    return deepest
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+def load_prefs(raw: str | None) -> dict:
+    """Stored preferences, or {} if they can't be served back as JSON (NaN, nesting, not an object)."""
+    try:
+        prefs = json.loads(raw or "{}", parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(prefs, dict) or json_depth(prefs) > PREFS_MAX_DEPTH:
+        return {}
+    return prefs
 
 
 @dataclass
@@ -126,12 +163,8 @@ def load_session(request: Request) -> CurrentUser | None:
             "UPDATE sessions SET last_seen_at=?, expires_at=?, ip=? WHERE id=?",
             (now, now + settings.session_days * 86400, getattr(request.state, "client_ip", None), digest),
         )
-    try:
-        prefs = json.loads(row["prefs"] or "{}")
-    except json.JSONDecodeError:
-        prefs = {}
     return CurrentUser(row["id"], row["username"], row["display_name"] or "", row["role"],
-                       bool(row["totp_enabled"]), prefs, digest)
+                       bool(row["totp_enabled"]), load_prefs(row["prefs"]), digest)
 
 
 def require_user(request: Request) -> CurrentUser:
@@ -317,7 +350,8 @@ def setup(body: SetupIn, request: Request, response: Response):
     if users_exist():
         raise HTTPException(409, "Setup is already complete.")
     token = db.get_meta("setup_token")
-    if not token or not secrets.compare_digest(body.code.strip().lower(), str(token)):
+    # bytes: compare_digest raises on non-ASCII text instead of saying no
+    if not token or not secrets.compare_digest(body.code.strip().lower().encode(), str(token).encode()):
         db.audit("setup_failed", ip=ip)
         raise HTTPException(403, "That setup code isn't right. Find it in the container log.")
     uname = body.username.strip().lower()
@@ -326,8 +360,16 @@ def setup(body: SetupIn, request: Request, response: Response):
     problem = password_problem(body.password, uname)
     if problem:
         raise HTTPException(400, problem)
-    uid = _create_user(uname, body.password, "admin", body.displayName)
-    db.set_meta("setup_token", None)
+    # use up the one-time code before the (slow) password hash, so a double submit makes one admin
+    claimed = db.execute("UPDATE meta SET value=? WHERE key='setup_token' AND value=?",
+                         (json.dumps(None), json.dumps(token))).rowcount
+    if claimed != 1:
+        raise HTTPException(409, "Setup is already complete.")
+    try:
+        uid = _create_user(uname, body.password, "admin", body.displayName)
+    except Exception:
+        db.set_meta("setup_token", token)
+        raise
     token = create_session(request, uid, mfa=False)
     set_session_cookie(request, response, token)
     db.audit("setup_admin", user_id=uid, ip=ip)
@@ -339,6 +381,18 @@ def _invite(token: str, kind: str) -> dict | None:
     if not row or row["used_at"] or row["expires_at"] < time.time():
         return None
     return row
+
+
+def _claim(invite_id: str) -> bool:
+    """Mark a link used, atomically: True for exactly one of any number of requests racing for it."""
+    now = int(time.time())
+    cur = get_db().execute("UPDATE invites SET used_at=? WHERE id=? AND used_at IS NULL AND expires_at>=?",
+                           (now, invite_id, now))
+    return cur.rowcount == 1
+
+
+def _unclaim(invite_id: str) -> None:
+    get_db().execute("UPDATE invites SET used_at=NULL, used_by=NULL WHERE id=?", (invite_id,))
 
 
 @router.get("/invite/{token}")
@@ -366,8 +420,19 @@ def register(body: RegisterIn, request: Request, response: Response):
     problem = password_problem(body.password, uname)
     if problem:
         raise HTTPException(400, problem)
-    uid = _create_user(uname, body.password, row["role"], body.displayName)
-    db.execute("UPDATE invites SET used_by=?, used_at=? WHERE id=?", (uid, int(time.time()), row["id"]))
+    # An invite makes one account. Claim it before the (slow) password hash: sign-ups racing for one
+    # link would otherwise all pass the check above and each get an account.
+    if not _claim(row["id"]):
+        raise HTTPException(404, "This invite link is invalid or has expired.")
+    try:
+        uid = _create_user(uname, body.password, row["role"], body.displayName)
+    except sqlite3.IntegrityError:
+        _unclaim(row["id"])
+        raise HTTPException(409, "That username is taken.") from None
+    except Exception:
+        _unclaim(row["id"])
+        raise
+    db.execute("UPDATE invites SET used_by=? WHERE id=?", (uid, row["id"]))
     token = create_session(request, uid, mfa=False)
     set_session_cookie(request, response, token)
     db.audit("register", user_id=uid, ip=ip, detail=f"invite by {row['created_by']}")
@@ -398,9 +463,11 @@ def reset_password(body: ResetIn, request: Request, response: Response):
     problem = password_problem(body.password, user["username"])
     if problem:
         raise HTTPException(400, problem)
+    if not _claim(row["id"]):  # a reset link works once
+        raise HTTPException(404, "This reset link is invalid or has expired.")
     now = int(time.time())
     db.execute("UPDATE users SET pw_hash=?, pw_changed_at=? WHERE id=?", (hash_password(body.password), now, user["id"]))
-    db.execute("UPDATE invites SET used_by=?, used_at=? WHERE id=?", (user["id"], now, row["id"]))
+    db.execute("UPDATE invites SET used_by=? WHERE id=?", (user["id"], row["id"]))
     db.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
     db.audit("password_reset", user_id=user["id"], ip=ip)
     if user["totp_enabled"]:
@@ -421,8 +488,15 @@ def update_me(body: MeIn, user: CurrentUser = Depends(require_user)):
     if body.displayName is not None:
         db.execute("UPDATE users SET display_name=? WHERE id=?", (body.displayName.strip()[:60], user.id))
     if body.prefs is not None:
-        blob = json.dumps(body.prefs)
-        if len(blob) > 8000:
+        # stored prefs are sent back on every sign-in check: anything that can't be (NaN, nesting a
+        # thousand deep) would turn this account's every page load into a server error
+        if json_depth(body.prefs) > PREFS_MAX_DEPTH:
+            raise HTTPException(400, "Preferences are nested too deeply.")
+        try:
+            blob = json.dumps(body.prefs, allow_nan=False)
+        except (ValueError, TypeError):
+            raise HTTPException(400, "Preferences must be plain JSON (no NaN or Infinity).") from None
+        if len(blob) > PREFS_MAX_BYTES:
             raise HTTPException(400, "Preferences too large.")
         db.execute("UPDATE users SET prefs=? WHERE id=?", (blob, user.id))
     return {"ok": True}
@@ -430,6 +504,8 @@ def update_me(body: MeIn, user: CurrentUser = Depends(require_user)):
 
 @router.post("/password")
 def change_password(body: PasswordIn, request: Request, user: CurrentUser = Depends(require_user)):
+    if not reauth_limiter.hit(f"u{user.id}"):
+        raise HTTPException(429, "Too many attempts. Wait a few minutes and try again.")
     db = get_db()
     row = db.one("SELECT pw_hash FROM users WHERE id=?", (user.id,))
     if not row or not verify_password(body.current, row["pw_hash"]):
@@ -479,7 +555,10 @@ def totp_enable(body: CodeIn, request: Request, user: CurrentUser = Depends(requ
         raise HTTPException(429, "Too many attempts.")
     db = get_db()
     row = db.one("SELECT totp_secret FROM users WHERE id=?", (user.id,))
-    counter = totp_verify((row or {}).get("totp_secret") or "", body.code)
+    secret = (row or {}).get("totp_secret")
+    if not secret:  # without a pending secret the "code" would be one anybody can compute
+        raise HTTPException(409, "Start two-factor setup first.")
+    counter = totp_verify(secret, body.code)
     if counter is None:
         raise HTTPException(400, "That code didn't match. Check your phone's clock.")
     db.execute("UPDATE users SET totp_enabled=1, totp_last=? WHERE id=?", (counter, user.id))
@@ -490,6 +569,8 @@ def totp_enable(body: CodeIn, request: Request, user: CurrentUser = Depends(requ
 
 @router.post("/totp/disable")
 def totp_disable(body: CodeIn, request: Request, user: CurrentUser = Depends(require_user)):
+    if not reauth_limiter.hit(f"u{user.id}"):
+        raise HTTPException(429, "Too many attempts. Wait a few minutes and try again.")
     db = get_db()
     row = db.one("SELECT * FROM users WHERE id=?", (user.id,))
     if not row or not verify_password(body.password or "", row["pw_hash"]):

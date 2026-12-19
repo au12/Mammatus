@@ -81,6 +81,37 @@ def _json(send_status: int, detail: str, extra: dict | None = None) -> Response:
     return JSONResponse({"detail": detail}, status_code=send_status, headers=extra or {})
 
 
+async def _read_body(receive, limit: int):
+    """The whole request body, or None as soon as it passes ``limit`` bytes. A disconnect reads as the
+    end of the body (the app then sees the disconnect on its next receive)."""
+    chunks, size = [], 0
+    while True:
+        message = await receive()
+        if message["type"] != "http.request":
+            return b"".join(chunks)
+        chunk = message.get("body", b"")
+        size += len(chunk)
+        if size > limit:
+            return None
+        chunks.append(chunk)
+        if not message.get("more_body", False):
+            return b"".join(chunks)
+
+
+def _replay(body: bytes, receive):
+    """An ASGI receive that hands the app the body already read, then passes through (disconnects)."""
+    sent = False
+
+    async def replay():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return await receive()
+
+    return replay
+
+
 class GuardMiddleware:
     """Client IP, session loading, CSRF/origin checks, rate limits and security headers."""
 
@@ -128,6 +159,13 @@ class GuardMiddleware:
             if not limiter.hit(key):
                 return await _json(429, "Slow down", {"Retry-After": str(limiter.retry_after(key))})(
                     scope, receive, send_wrapper)
+            if method not in ("GET", "HEAD", "OPTIONS"):
+                # A chunked body has no Content-Length to check: count what actually arrives, so no
+                # request (signed in or not) can make the server hold more than MAX_BODY in memory.
+                body = await _read_body(receive, MAX_BODY)
+                if body is None:
+                    return await _json(413, "Request too large")(scope, receive, send_wrapper)
+                receive = _replay(body, receive)
         await self.app(scope, receive, send_wrapper)
 
     @staticmethod

@@ -122,7 +122,42 @@ async def get_bytes(url: str, ok404: bool = False, **kw) -> bytes | None:
 
 async def get_json(url: str, ok404: bool = False, **kw):
     resp = await request("GET", url, ok404=ok404, **kw)
-    return None if resp is None else resp.json()
+    if resp is None:
+        return None
+    try:
+        return resp.json()
+    except ValueError as exc:  # an HTML error page, a cut-off body, bad bytes (JSON and Unicode errors alike)
+        raise FetchError(f"unreadable response from {urlparse(url).netloc}", resp.status_code) from exc
+
+
+def parse_s3_listing(content: bytes) -> tuple[list[tuple[str, int]], bool, str | None]:
+    """(key, size) pairs, whether the listing is truncated, and the continuation token."""
+    try:
+        root = ET.fromstring(content)
+    except (ET.ParseError, LookupError, ValueError) as exc:  # LookupError: an unknown declared encoding
+        raise FetchError(f"unreadable bucket listing: {exc}") from exc
+    out: list[tuple[str, int]] = []
+    truncated, token = False, None
+    for el in root:
+        tag = _S3_NS.sub("", el.tag)
+        if tag == "Contents":
+            key, size = None, 0
+            for c in el:
+                ctag = _S3_NS.sub("", c.tag)
+                if ctag == "Key":
+                    key = c.text
+                elif ctag == "Size":
+                    try:
+                        size = int(c.text or 0)
+                    except ValueError:
+                        size = 0
+            if key:
+                out.append((key, size))
+        elif tag == "IsTruncated":
+            truncated = (el.text or "").lower() == "true"
+        elif tag == "NextContinuationToken":
+            token = el.text
+    return out, truncated, token
 
 
 async def fetch_ranges(url: str, ranges: list[tuple[int, int | None]], gap: int = 128 * 1024) -> list[bytes]:
@@ -185,25 +220,8 @@ async def list_s3(bucket_url: str, prefix: str, max_pages: int = 6) -> list[tupl
             params["continuation-token"] = token
         resp = await request("GET", bucket_url.rstrip("/") + "/", params=params)
         assert resp is not None
-        root = ET.fromstring(resp.content)
-        token = None
-        truncated = False
-        for el in root:
-            tag = _S3_NS.sub("", el.tag)
-            if tag == "Contents":
-                key = size = None
-                for c in el:
-                    ctag = _S3_NS.sub("", c.tag)
-                    if ctag == "Key":
-                        key = c.text
-                    elif ctag == "Size":
-                        size = int(c.text or 0)
-                if key:
-                    out.append((key, size or 0))
-            elif tag == "IsTruncated":
-                truncated = (el.text or "").lower() == "true"
-            elif tag == "NextContinuationToken":
-                token = el.text
+        keys, truncated, token = parse_s3_listing(resp.content)
+        out.extend(keys)
         if not truncated or not token:
             break
     return out
@@ -218,9 +236,17 @@ async def list_gcs(bucket: str, prefix: str, max_pages: int = 6) -> list[tuple[s
             params["pageToken"] = token
         url = f"https://storage.googleapis.com/storage/v1/b/{quote(bucket)}/o"
         data = await get_json(url, params=params)
-        for item in (data or {}).get("items", []):
-            out.append((item["name"], int(item.get("size", 0))))
-        token = (data or {}).get("nextPageToken")
-        if not token:
+        data = data if isinstance(data, dict) else {}
+        items = data.get("items")
+        for item in items if isinstance(items, list) else ():
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            try:
+                size = int(item.get("size", 0))
+            except (TypeError, ValueError):
+                size = 0
+            out.append((item["name"], size))
+        token = data.get("nextPageToken")
+        if not isinstance(token, str) or not token:
             break
     return out

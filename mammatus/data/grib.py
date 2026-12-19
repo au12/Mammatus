@@ -175,9 +175,43 @@ class Decoded:
     units: str = ""
 
 
+class BadMessage(ValueError):
+    """Bytes that are not one whole GRIB2 message (a cut-off download, a stale index, a damaged file)."""
+
+
+def check_grib2(data: bytes) -> bytes:
+    """The one GRIB2 message at the start of ``data``, after checking its framing.
+
+    ecCodes trusts the lengths written inside a message, and some cut-off messages crash the whole
+    process (a segfault, not an exception). So the framing is checked here first: the indicator
+    section, the total length, every section's length and number, and the closing "7777"."""
+    if len(data) < 16 or data[:4] != b"GRIB":
+        raise BadMessage("not a GRIB message")
+    if data[7] != 2:
+        raise BadMessage(f"GRIB edition {data[7]} is not supported")
+    total = int.from_bytes(data[8:16], "big")
+    if total < 16 + 4 or total > len(data):
+        raise BadMessage(f"GRIB message is cut off ({len(data)} of {total} bytes)")
+    if data[total - 4:total] != b"7777":
+        raise BadMessage("GRIB message has no end marker")
+    off, end, last = 16, total - 4, 0
+    while off < end:
+        if end - off < 5:
+            raise BadMessage("GRIB section header is cut off")
+        length, number = int.from_bytes(data[off:off + 4], "big"), data[off + 4]
+        if length < 5 or off + length > end or not 1 <= number <= 7:
+            raise BadMessage(f"bad GRIB section {number} at byte {off}")
+        last = number
+        off += length
+    if last != 7:
+        raise BadMessage("GRIB message has no data section")
+    return data[:total] if total != len(data) else data
+
+
 def decode_message(data: bytes) -> Decoded:
     import eccodes
 
+    data = check_grib2(data)
     h = eccodes.codes_new_from_message(data)
     try:
         get = eccodes.codes_get
