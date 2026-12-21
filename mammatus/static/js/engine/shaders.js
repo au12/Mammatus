@@ -6,9 +6,20 @@ const float PI = 3.141592653589793;
 const float TAU = 6.283185307179586;
 uniform vec4 u_view;    // lon0, lat0, k (device px per radian at the equator), t (0 globe .. 1 flat)
 uniform vec4 u_vp;      // width, height (device px), f (focal px), D (camera distance, unit sphere)
-uniform vec2 u_merc;    // mercator y of the view center, globe scale factor
+uniform vec2 u_merc;    // mercator y of the view center; where the world is cut (radians east of lon0)
 
 float wrapPi(float a) { return a - TAU * floor((a + PI) / TAU); }
+
+// Off the pure globe the world is cut along one meridian: the far edge of the morph mesh (which
+// sits up to 1 degree off the view centre) and of the flat map. Overlays wrap on the same cut, so
+// nothing lands on the wrong side of the gap the morph opens there.
+float cutLon(float lon) { return wrapPi(lon - u_view.x - u_merc.y) + u_merc.y; }
+
+// A segment whose ends lie on either side of the cut would be drawn straight across the gap
+// (or across the whole flat map). Never on the globe, which has no cut.
+bool crossesCut(vec2 a, vec2 b) {
+  return u_view.w > 0.001 && abs(wrapPi(a.x - u_view.x - u_merc.y) - wrapPi(b.x - u_view.x - u_merc.y)) > PI;
+}
 
 vec3 globeCam(vec2 ll) {
   float dl = ll.x - u_view.x;
@@ -27,7 +38,7 @@ vec3 projectPx(vec2 ll) {
 #ifdef MESH
   float dl = ll.x - u_view.x;   // the morph mesh is centred on the view, never wraps
 #else
-  float dl = wrapPi(ll.x - u_view.x);
+  float dl = cutLon(ll.x);
 #endif
   float lat = clamp(ll.y, -1.4844222, 1.4844222);
   float my = log(tan(PI * 0.25 + lat * 0.5));
@@ -530,7 +541,7 @@ void main() {
   vec3 pb = projectPx(radians(a_b.xy));
   vec2 d = pb.xy - pa.xy;
   float len = length(d);
-  if (pa.z < 0.0 || pb.z < 0.0 || len > 0.6 * max(u_vp.x, u_vp.y) || len < 1e-4) {
+  if (pa.z < 0.0 || pb.z < 0.0 || len > 0.6 * max(u_vp.x, u_vp.y) || len < 1e-4 || crossesCut(radians(a_a.xy), radians(a_b.xy))) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return;
   }
   vec2 dir = d / len;
@@ -568,8 +579,11 @@ uniform sampler2D u_colors;
 uniform float u_ncolors;
 out vec4 v_col;
 out float v_vis;
+out vec2 v_cut;   // near the cut: x east side, y west side (a triangle with both straddles the gap)
 void main() {
   vec3 p = projectPx(radians(a_ll));
+  float dl = wrapPi(radians(a_ll.x) - u_view.x - u_merc.y);
+  v_cut = u_view.w > 0.001 ? vec2(step(0.5 * PI, dl), step(dl, -0.5 * PI)) : vec2(0.0);
   float idx = a_owner;
   vec2 uv = vec2((mod(idx, 1024.0) + 0.5) / 1024.0, (floor(idx / 1024.0) + 0.5) / u_ncolors);
   v_col = texture(u_colors, uv);
@@ -582,9 +596,10 @@ export const FILL_FS = /* glsl */ `#version 300 es
 precision highp float;
 in vec4 v_col;
 in float v_vis;
+in vec2 v_cut;
 out vec4 o_color;
 void main() {
-  if (v_vis < 0.0 || v_col.a < 0.01) discard;
+  if (v_vis < 0.0 || v_col.a < 0.01 || min(v_cut.x, v_cut.y) > 0.0) discard;
   o_color = vec4(v_col.rgb * v_col.a, v_col.a);
 }`;
 
@@ -682,7 +697,7 @@ void main() {
   float age = a_state.z;
   float life = u_maxAge * (0.55 + 0.45 * a_state.w);
   float fade = smoothstep(0.0, 0.35, age) * (1.0 - smoothstep(life * 0.75, life, age));
-  if (pa.z < 0.0 || pb.z < 0.0 || len < 0.2 || len > 200.0 || sp < 0.3) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (pa.z < 0.0 || pb.z < 0.0 || len < 0.2 || len > 200.0 || sp < 0.3 || crossesCut(tail, ll)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   vec2 dir = d / len, nrm = vec2(-dir.y, dir.x);
   float hw = u_width * 0.5 + 0.8;
   vec2 p = mix(pa.xy, pb.xy, a_corner.x) + nrm * a_corner.y * hw;
@@ -931,7 +946,7 @@ void main() {
   vec3 pb = projectPx(radians(a_ll.zw));
   vec2 d = pb.xy - pa.xy;
   float len = length(d);
-  if (pa.z < 0.02 || pb.z < 0.0 || len < 1e-3 || len > 0.5 * max(u_vp.x, u_vp.y)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (pa.z < 0.02 || pb.z < 0.0 || len < 1e-3 || len > 0.5 * max(u_vp.x, u_vp.y) || crossesCut(radians(a_ll.xy), radians(a_ll.zw))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   vec2 dir = d / len;
   vec2 nrm = vec2(-dir.y, dir.x) * a_kind.y;
   vec2 local = vec2(a_corner.x * 1.25, mix(-0.35, 1.35, a_corner.y * 0.5 + 0.5)) * u_size;

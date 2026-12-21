@@ -393,3 +393,46 @@ def test_frame_cache_cap_counts_only_the_frame_cache(tmp_path):
     assert cache.scan() == 3_000_000
     assert cache.cleanup({tmp_path / "frames" / "gfs" / "2026121812"}, retention_hours=10**6) == 0
     assert len(list((tmp_path / "frames" / "gfs").iterdir())) == 3
+
+
+JS_CUT = r"""
+import { Camera } from "%(module)s";
+const cam = new Camera();
+cam.setViewport(1200, 800, 1);
+cam.mode = "auto";
+cam.lat = 70; cam.lon = 135.7; cam.zoom = 2.85;
+const d = cam.derived();
+// the morph mesh is centred on 136 (even degrees), so its far edge is the meridian -44
+const east = cam.project(136 + 179.8, 75, d), west = cam.project(136 - 179.8, 75, d);
+cam.mode = "globe";
+const g = cam.derived();
+console.log(JSON.stringify({ t: d.t, cut: d.cut, east: east.x - 600, west: west.x - 600, globeCut: g.cut }));
+"""
+
+
+def test_overlays_wrap_where_the_morphing_globe_splits(tmp_path):
+    # While the globe morphs to the flat map the world splits along the morph mesh's far edge,
+    # which sits up to a degree off the view centre. Overlays used to wrap at the view centre's
+    # antimeridian instead, so a sliver landed on the wrong side of the gap and lines spanning the
+    # split were drawn straight across it (the shaders now cut them with crossesCut()).
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    module = (Path(__file__).resolve().parents[1] / "mammatus/static/js/engine/camera.js").as_posix()
+    script = tmp_path / "cut.mjs"
+    script.write_text(JS_CUT % {"module": module})
+    run = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[-2000:]
+    out = json.loads(run.stdout)
+    assert 0.001 < out["t"] < 0.999
+    assert out["cut"] == pytest.approx(0.3 * np.pi / 180, abs=1e-9)
+    assert out["east"] > 0 and out["west"] < 0   # each side of the split keeps its own overlays
+    assert out["globeCut"] == 0
+    shaders = (Path(__file__).resolve().parents[1] / "mammatus/static/js/engine/shaders.js").read_text()
+    for vs in ("LINE_VS", "PARTICLE_DRAW_VS", "FRONTSYM_VS"):
+        body = shaders.split(f"export const {vs}")[1].split("export const")[0]
+        assert "crossesCut(" in body, vs
+    fill = shaders.split("export const FILL_FS")[1].split("export const")[0]
+    assert "v_cut" in fill

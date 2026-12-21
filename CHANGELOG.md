@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.6.5 — 2026-12-21
+
+Auto view no longer draws stray lines and colours across the gap that opens where the globe splits
+as it unrolls into the flat map.
+
+### Fixes
+- **No more lines bridging the split.** While the globe morphs into the flat map, the world tears open along
+  the meridian opposite the view, and near the poles that gap is right in the middle of the screen. Isobars,
+  contours, fronts and borders that crossed it were drawn as straight streaks from one side of the gap to the
+  other, and alert fills and wind particles could smear across it the same way. Anything that spans the split
+  is now cut there, on the morphing globe and on the flat map. The 3D globe, which has no split, is unchanged.
+- **Overlays stay on the right side of the gap.** The map's tear sits up to a degree off the view centre, but
+  overlays and labels wrapped at the view centre, so a thin sliver of them landed on the far side of the gap
+  from the land beneath them. They now wrap exactly where the map splits.
+
 ## 1.6.4 — 2026-12-19
 
 Fixes for bugs found by fuzzing the whole app: one could freeze every map layer until a restart, one could

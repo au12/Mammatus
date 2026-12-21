@@ -1,3 +1,3 @@
 """Mammatus: a self-hosted weather model viewer."""
 
-__version__ = "1.6.4"
+__version__ = "1.6.5"

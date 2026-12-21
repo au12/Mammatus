@@ -65,7 +65,10 @@ export class Camera {
     const m = 1 + t * (1 / Math.cos(Math.min(Math.abs(lat0), 80 * DEG)) - 1);
     const kg = this.k * m;
     const D = 1 + this.f / kg;
-    return { t, lat0, lon0: this.lon * DEG, D, kg, merc0: mercY(Math.max(-MAX_LAT_FLAT, Math.min(MAX_LAT_FLAT, this.lat)) * DEG) };
+    // where the world is cut off the pure globe: the morph mesh's far edge (it sits on even degrees,
+    // see renderer._drawSurface), so overlays and labels wrap exactly where the base map splits
+    const cut = t > 0.001 && t < 0.999 ? (Math.round(this.lon / 2) * 2 - this.lon) * DEG : 0;
+    return { t, lat0, lon0: this.lon * DEG, D, kg, cut, merc0: mercY(Math.max(-MAX_LAT_FLAT, Math.min(MAX_LAT_FLAT, this.lat)) * DEG) };
   }
 
   uniforms() {
@@ -75,7 +78,7 @@ export class Camera {
     return {
       view: [d.lon0, d.lat0, this.k * dpr, d.t],
       vp: [this.w * dpr, this.h * dpr, this.f * dpr, d.D],
-      merc: [d.merc0, 0],
+      merc: [d.merc0, d.cut],
       d,
     };
   }
@@ -92,7 +95,7 @@ export class Camera {
     const gxp = px * s, gyp = gy * s;
     const vis = gz - 1 / d.D;
     const fl = Math.max(-MAX_LAT_FLAT * DEG, Math.min(MAX_LAT_FLAT * DEG, lat));
-    const fx = wrapPi(dl) * this.k, fy = (mercY(fl) - d.merc0) * this.k;
+    const fx = (wrapPi(dl - (d.cut || 0)) + (d.cut || 0)) * this.k, fy = (mercY(fl) - d.merc0) * this.k;
     const x = gxp + (fx - gxp) * d.t, y = gyp + (fy - gyp) * d.t;
     return { x: this.w / 2 + x, y: this.h / 2 - y, vis: d.t >= 1 ? 1 : vis + (1 - vis) * d.t };
   }
