@@ -1,24 +1,25 @@
-// Sky view: the atmosphere above a point in 3D. Opened from the point card ("Sky"), the S key or a
-// #sky= link; the map's timeline keeps driving the time, and can be dragged to any minute between its steps.
+// Sky view: the atmosphere above a point in 3D. Opened from the Sky tab, the point card, the S key or a #sky=
+// link. It keeps its own time, to the minute (hud.js: the day strip, the moments, the time-lapse).
 //
-// The camera swoops from the map's top-down view into a side view at true scale: the ground at the bottom,
-// 52,000 ft at the top, the altitude ruler exact on the point's vertical plane. Pinching out pulls back and
-// up to about 100 km across. "From the ground" puts you under the sky at the point, looking up.
+// You stand at the treetops looking round (or rise up through the clouds), or see the sky from the side: a slice
+// at true scale with the ground at the bottom, the altitude ruler exact on the point's vertical plane. Pinching
+// out there pulls back and up to about 100 km across. This file is the camera, the light and the loop; hud.js
+// is the controls and the words; render.js and shaders.js draw.
 import { h, clamp, reducedMotion, isTouch } from "../util.js";
 import * as API from "../api.js";
-import { icon } from "../ui/icons.js";
 import { toast, toastError } from "../ui/toast.js";
-import { fmt, units, compass, toDisplay, label } from "../units.js";
 import { when } from "../time.js";
 import { decodeStars } from "../data/basemap.js";
 import { loadMilkyWay, withFaintStars } from "../milkyway.js";
 import { SkyRenderer, M4, norm, cross } from "./render.js";
 import { Loader, plan, frameIds, mergeBands, flow, inConus, N, NZ, ZTOP } from "./data.js";
 import { fetchTerrain, modelTerrain, EARTH_R } from "./terrain.js";
+import { Land } from "./land.js";
 import * as A from "./astro.js";
 import { Storm } from "./bolts.js";
 import { Ambience } from "./audio.js";
 import { onBattery } from "../power.js";
+import { Hud, heightOne, compass8 } from "./hud.js";
 
 // Up for a camera looking along `fwd` at heading `hd` (radians): square to the view and turning smoothly
 // with it through the zenith and the nadir, where world up and the view direction meet.
@@ -31,41 +32,23 @@ const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const wrapDeg = (a) => ((a % 360) + 540) % 360 - 180;
 const DRIFT = 4;           // clouds drift at 4x real time
 const WRAP = 25.6 * 4096;  // km: the drift offsets start over here (days away), on a multiple of the noise's tiles
-const RISE = 0.016, EVOLVE = 0.03, FALL = 0.13;      // km/s: billowing of the cloud shapes, of their fine detail, falling rain
-const EXPOSURE = 3.3;      // daylight exposure: a sunlit cloud top just reaches white
-const DAY_SKY = 0.0214;    // the low sky's radiance (per unit of sunlight) under a high sun, which that exposure is for
-const DUSK_SKY = 0.0004;    // ... and with the sun 3 degrees down
+const RISE = 0.006, EVOLVE = 0.011, FALL = 0.13;     // km/s: billowing of the cloud shapes, of their fine detail, falling rain
+const EXPOSURE = 4.2;      // daylight exposure: a sunlit cloud top just reaches white
+const DAY_SKY = 0.060;     // the low sky's radiance (per unit of sunlight) under a high sun, which that exposure is for
+const DUSK_SKY = 0.0004;   // ... and with the sun some 4 degrees down
+const OPENS = 0.72;        // how far the exposure keeps pace with a fading sky (1: all the way, and dusk would look like day)
 const MOONLIGHT = 0.004;   // the full moon against the sun (really 400 times less again: this is a night you can see)
+// white balance: the light of the sun 35 degrees up in clear air shows as (nearly) white
+const WHITE = (() => { const c = A.sunlight(35, 0, 9), l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; return c.map((x) => Math.pow(l / x, 0.85)); })();
 const hermite = (t) => t * t * (3 - 2 * t);
-const H0 = 16.8;           // km of height shown at true scale (ground to just above 52,000 ft)
-
-const MEANING = {
-  Fg: "Cloud at ground level: water droplets so dense that visibility drops below a kilometre.",
-  St: "A low, flat, grey sheet with a featureless base. Drizzle at most; it forms where moist air is cooled from below or lifted gently.",
-  Sc: "Low heaps and rolls joined into a layer, with darker and brighter patches. Usually dry, sometimes light drizzle or flurries.",
-  Cu: "Heaps of cloud on rising thermals: flat bases at the condensation level, sunlit cauliflower tops.",
-  TCu: "Cumulus growing tall in unstable air. Showers are possible, and some grow into thunderstorms.",
-  Cb: "A thunderstorm: from near the ground to the top of the troposphere. Lightning, heavy rain, gusts and possibly hail. The anvil spreads where the updraft meets the stable stratosphere.",
-  Ns: "A thick, dark rain or snow cloud with a ragged base. Steady precipitation; the sun is completely hidden.",
-  Ac: "Mid-level patches and rolls of small cloudlets, often in rows. On a humid summer morning they can hint at storms later.",
-  As: "A grey or bluish mid-level sheet; the sun shows as if through frosted glass, with no halo. Often comes ahead of a warm front.",
-  Ci: "High, thin fibres of ice crystals, combed out by the wind aloft. Fair weather, but a thickening deck can mean a front is coming.",
-  Cs: "A thin, milky veil of ice crystals high up. It makes halos around the sun and moon, and often precedes rain by 12 to 24 hours.",
-  Cc: "Tiny high ripples of ice or supercooled droplets, like fish scales. Short-lived and uncommon.",
-};
-// heights rounded the way a pilot would read them: 31,200 ft, 9.5 km
-function heightOne(m) {
-  if (units().height === "m") return m >= 1000 ? `${(m / 1000).toFixed(m >= 10000 ? 1 : 2).replace(/\.?0+$/, "")} km` : `${Math.round(m / 10) * 10} m`;
-  const ft = m / 0.3048;
-  return `${(Math.round(ft / (ft < 3000 ? 50 : 100)) * (ft < 3000 ? 50 : 100)).toLocaleString()} ft`;
+const EYE = 0.022;         // km: "from the ground" is from just above the treetops
+// How much detail this device managed, found out by drawing (SkyView.adapt) and remembered for a fortnight, so a
+// slow one doesn't stutter its way down to it again each time.
+function keptDetail() {
+  try { const k = JSON.parse(localStorage.getItem("mammatus-sky-detail")); if (k && Date.now() - k.at < 14 * 86400000) return k.d; } catch { /* no storage, or nothing in it */ }
+  return 2;
 }
-function heightRange(a, b) {
-  const x = heightOne(a), y = heightOne(b);
-  const u = units().height === "m" ? "" : " ft";
-  return u && x.endsWith(u) && y.endsWith(u) ? `${x.slice(0, -u.length)}–${y}` : `${x}–${y}`;
-}
-
-const PRECIP = { rain: "Rain reaching the ground", snow: "Snow reaching the ground", virga: "Virga: precipitation evaporating before it lands", none: "" };
+function keepDetail(d) { try { localStorage.setItem("mammatus-sky-detail", JSON.stringify({ d, at: Date.now() })); } catch { /* it is found out again next time */ } }
 
 export class SkyView {
   constructor(app) {
@@ -74,14 +57,18 @@ export class SkyView {
     this.loader = new Loader();
     this.storm = new Storm();
     this.sound = new Ambience();
-    this.view = { mode: "side", heading: 0, zoom: 0, pitchU: 0, look: 22, fov: 74 };
+    this.view = { mode: "ground", heading: 0, zoom: 0, pitchU: 0, look: 22, fov: 74 };
     this.display = { A: null, B: null, mix: 0, morph: null };
     this.frames = new Map();    // key -> decoded frame
     this.blocked = new Set();
     this.bandDrift = [];        // how far each height band's clouds have drifted
     this.rise = 0; this.evo = 0; this.fall = 0;
+    this.clock = 0;             // seconds the view has been drawing (it stands while the view does)
     this.flows = new Map();     // "A|B|bands" -> how far each band's clouds move between the two frames
     this.waiters = [];
+    this.free = null;           // the time shown, to the second (null: the map's)
+    this.alt = 0;               // how high over the ground you are going to be (km), and are now
+    this.altNow = 0;
     this.storm.edge = (x, y, dx, dy) => this.rainEdge(x, y, dx, dy);
     // thunder: each flash's own, heard at the point
     this.storm.onFlash = (f) => {
@@ -110,9 +97,9 @@ export class SkyView {
     if (this.isOpen) { this.setPoint(p); return; }
     try {
       if (!this.r) {
-        this.canvas = h("canvas", { id: "skycanvas", "aria-label": "Sky view. Drag to look around, pinch or scroll to zoom." });
+        this.canvas = h("canvas", { id: "skycanvas", tabindex: "0", "aria-label": "The sky. Drag to look around, pinch or scroll to zoom, tap anything to learn what it is." });
         document.body.insertBefore(this.canvas, document.getElementById("ui"));
-        this.r = new SkyRenderer(this.canvas, { lowPower: app.renderer.lowPower });
+        this.r = new SkyRenderer(this.canvas, { lowPower: app.renderer.lowPower, detail: keptDetail() });
         this.r.onLost = () => { if (this.isOpen) { toast("The Sky view lost its graphics context", { type: "error" }); this.exit(true); } };
         this.r.loadEarth(!app.renderer.lowPower);
         const r = this.r;
@@ -131,7 +118,19 @@ export class SkyView {
     }
     this.isOpen = true;
     this.prefs = app.prefs;
-    this.view.mode = app.prefs.skyView === "ground" ? "ground" : "side";
+    this.view.mode = app.prefs.skyFrom === "side" ? "side" : "ground";
+    // the map's hour, when that is one the sky can be shown at; else now
+    this.free = Date.now() / 1000;
+    if (app.state.source?.type === "model") {
+      const t = app.timelineTime() / 1000, [lo, hi] = this.timeRange();
+      if (t > lo + 1800 && t < hi) this.free = t;
+    }
+    // you come in from above and settle at the treetops
+    this.alt = 0;
+    this.altNow = this.view.mode === "ground" && !reducedMotion() ? 1.4 : 0;
+    this.altAnim = this.altNow ? { from: this.altNow, to: 0, t0: performance.now() + 500, dur: 3000 } : null;
+    this.turn = null; this.lapse = null; this.moment = Math.abs(this.free - Date.now() / 1000) < 120 ? "now" : null; this._dayDrawn = null; this._modeShown = null; this._mkKey = null; this._timeShown = null;
+    this.view.look = 18; this.view.fov = 74; this.view.zoom = 0; this.view.pitchU = 0;
     this.source = app.prefs.skySource || "auto";
     app.card?.close(false);
     if (app.drawer?.isOpen()) app.drawer.close();
@@ -139,6 +138,8 @@ export class SkyView {
     document.body.classList.add("sky-open");
     this.canvas.classList.remove("out");
     this.buildUI();
+    clearInterval(this._creepTimer);
+    this._creepTimer = setInterval(() => this.creep(), 30000);
     this.r.resize();
     this.r.makeNoise();
     this.relief = 0;            // the ground rises out of a level plain once its terrain is in
@@ -149,8 +150,6 @@ export class SkyView {
     // the map stops drawing underneath (once it has drawn at all: the app's start-up waits on that)
     const pause = () => { if (!this.isOpen || this.leaving) return; if (app.renderer.frames > 0) app.renderer.paused = true; else setTimeout(pause, 300); };
     setTimeout(pause, 700);
-    this._onIndex = () => this.onTime();
-    app.layers.addEventListener("index", this._onIndex);
     this._onResize = () => { this.r.resize(); this.dirty = true; };
     window.addEventListener("resize", this._onResize);
     this._onPop = () => { if (this.isOpen) this.exit(true); };
@@ -164,30 +163,37 @@ export class SkyView {
     this.time0 = performance.now();
     this.kick();
     app.updateHash?.();
+    app.onSky?.(true);
   }
 
   exit(fromHistory = false) {
     if (!this.isOpen || this.leaving) return;
     const app = this.app;
     this.leaving = true;
+    this.lapse = null;
+    clearInterval(this._creepTimer);
+    this.closeCard();
+    this.closeMenu();
+    document.body.classList.remove("sky-bare");
+    // up and away
+    if (this.view.mode === "ground" && !reducedMotion()) { this.altAnim = { from: this.altNow, to: this.altNow + 2.2, t0: performance.now(), dur: 1400 }; this.turnTo(null, -30, null, 1300); }
     this.intro = { t0: performance.now(), dur: reducedMotion() ? 10 : 1100, dir: -1 };
     app.renderer.paused = false;
     app.renderer.poke();
     this.canvas.classList.add("out");
     this.ui?.classList.add("out");
-    this.exitFab?.classList.add("out");
     this.ambient(false);
     this.sound.stop();
     this.disableTilt();
     for (const w of this.waiters) { clearTimeout(w.timer); w.resolve(); }      // (the timeline's play loop may be waiting on this sky)
     this.waiters = [];
-    // the map only has its steps: the timeline goes back to the nearest one
-    if (app.freeTime != null) { app.freeTime = null; app.timeline.setIndex(app.layers.index, app.layers.step()); }
+    // the map comes along to the hour you were looking at, when it has one near it
+    if (app.state.source?.type === "model" && this.free != null) app.nearTime?.(this.free * 1000);
+    app.onSky?.(false);
     if (!fromHistory && history.state?.sky) history.back();
     window.removeEventListener("popstate", this._onPop);
     window.removeEventListener("resize", this._onResize);
     document.removeEventListener("visibilitychange", this._onVis);
-    app.layers.removeEventListener("index", this._onIndex);
     setTimeout(() => {
       this.isOpen = false;
       this.leaving = false;
@@ -196,9 +202,8 @@ export class SkyView {
       document.body.classList.remove("sky-open");
       this.canvas.classList.remove("in", "out");
       this.ui?.remove();
-      this.exitFab?.remove();
       this.ui = null;
-      if (app.selected) app.card.show(app.selected);
+      if (app.selected && !app.stayQuiet) app.card.show(app.selected);
       app.updateAttribution?.();
       app.updateHash?.();
     }, reducedMotion() ? 50 : 1050);
@@ -225,10 +230,15 @@ export class SkyView {
     this.cityGlow = null;
     this._hazeAt = 0;
     this.tDisp = null;
+    this.closeCard();
     this.renderTitle();
     this.renderLayers();
     this.loadTerrain();
+    this.loadLand();
     this.onTime();
+    this.fc = null; this._day = null; this._dayDrawn = null; this._mkKey = null;
+    this.renderDay();
+    this.loadForecast();
     if (this.prefs.skyObs !== false) this.loadObserved();
     this.measureCityGlow();
     if (!first) this.kick();
@@ -255,6 +265,28 @@ export class SkyView {
       const f = this.cur || [...this.frames.values()].reverse().find((x) => this.isHere(x));
       if (f && this.isHere(f)) this.useModelTerrain(f);
     });
+  }
+
+  // What the land looks like: satellite pictures of it, from the same tiles as the map's base map (none on the
+  // plain ones: then the ground keeps the Blue Marble's colours)
+  loadLand() {
+    const id = this.app.basemapId?.();
+    const src = id === "esri" || id === "s2" ? id : null;
+    const key = `${src}@${this.p.lat},${this.p.lon}`;
+    if (this.landKey === key) return;
+    this._landAbort?.abort();
+    this.landKey = key;
+    this.land = null;
+    this.r.setLand(null);
+    if (!src) return;
+    const ac = (this._landAbort = new AbortController());
+    this.landLoader ||= new Land({ lowPower: this.r.lowPower });
+    this.landLoader.load(src, this.p.lat, this.p.lon, ac.signal, (k, pic, gain) => {
+      if (ac.signal.aborted || !this.r) return;
+      this.r.setLand(k, pic, gain);
+      this.fresh = true;
+      this.kick();
+    }).then((set) => { if (set && !ac.signal.aborted) { this.land = set; this.fresh = true; this.kick(); this.renderTitle(); } }, () => {});
   }
 
   isHere(f) { return !!this.p && Math.abs(f.head.lat - this.p.lat) < 1e-3 && Math.abs(f.head.lon - this.p.lon) < 1e-3; }
@@ -303,28 +335,43 @@ export class SkyView {
   // ---------------------------------------------------------------- time and data
   currentTime() {
     if (this.amb) return Date.now() / 1000;
-    if (this.app.freeTime != null) return this.app.freeTime / 1000;
+    if (this.free != null) return this.free;
     const st = this.app.layers.step();
     return (st?.time || new Date()).getTime() / 1000;
   }
 
-  onTime() {
+  // At "now" the sky keeps up with the clock, half a minute at a time: steps too small to see, so nothing the
+  // view has built up starts over.
+  creep() {
+    if (!this.isOpen || this.leaving || document.hidden || this.lapse) return;
+    if (!this.amb) {
+      if (this.moment !== "now" || !this._motion) return;
+      this.free = Date.now() / 1000;
+    }
+    this.onTime({ creep: true });
+    this.renderTime();
+  }
+
+  // sweep: a jump someone asked for by name (sunset, tomorrow): the sun races across the sky to it
+  onTime({ sweep = false, creep = false } = {}) {
     if (!this.isOpen || !this.p) return;
-    if (!this.amb) this.lastInteract = Math.max(this.lastInteract || 0, performance.now() - 60000 * 4);   // a new hour wakes a settled sky for a while
+    this._creeping = creep;
+    if (!this.amb && !creep) this.lastInteract = Math.max(this.lastInteract || 0, performance.now() - 60000 * 4);   // a new hour wakes a settled sky for a while
     const t = this.currentTime();
     const now = performance.now();
     // the sun and moon move to the new time along with the clouds (a jump of many hours just jumps)
-    const dur = this.morphMs();
-    if (this.tDisp == null || Math.abs(t - this.tDisp) > 6.5 * 3600 || reducedMotion()) { this.tDisp = t; this.tAnim = null; }
-    else if (t !== this.t) this.tAnim = { from: this.tDisp, to: t, t0: now, dur };
-    if (t !== this.t) { this.t = t; this.renderTitle(); }
+    if (sweep && !reducedMotion()) this.sweepTo = now + 2300;
+    const dur = this.morphMs(), gap = this.tDisp == null ? 0 : t - this.tDisp;
+    if (this.tDisp == null || (Math.abs(gap) > 6.5 * 3600 && !sweep) || reducedMotion() || (creep && Math.abs(gap) < 400)) { this.tDisp = t; this.tAnim = null; }
+    else if (t !== this.t) this.tAnim = { from: Math.abs(gap) > 86400 ? t - Math.sign(gap) * (Math.abs(gap) % 86400) : this.tDisp, to: t, t0: now, dur };
+    if (t !== this.t) { this.t = t; this.renderTitle(); if (!this.dragging) this.renderList(); }
     const pl = plan(this.app, t, this.p.lat, this.p.lon, { source: this.source, blocked: this.blocked });
     this.plan = pl;
     const [ida, idb] = frameIds(pl, this.p.lat, this.p.lon);
     this.want = { a: ida, b: idb, mix: pl.mix };
     // a change already under way hurries up when something else is wanted now
     const m = this.display.morph;
-    if (m && !this.app.playing) m.dur = Math.min(m.dur, now - m.t0 + 180);
+    if (m && !sweep) m.dur = Math.min(m.dur, now - m.t0 + 180);
     const load = (id) => (this.frames.has(id) ? Promise.resolve() : this.loader.get(id).then((f) => this.got(f)));
     this.loading = !(this.frames.has(ida) && this.frames.has(idb));
     this.renderStatus();
@@ -355,21 +402,46 @@ export class SkyView {
   // up with a finger dragging it (each move only goes a minute or two, so the sky still glides)
   morphMs() {
     if (reducedMotion()) return 1;
-    if (this.app.playing) return clamp(this.app.frameMs(), 120, 1500);
-    return this.app.timeline?.dragging ? 140 : 650;
+    const left = (this.sweepTo || 0) - performance.now();
+    if (left > 0) return left;
+    return this.dragging ? 140 : 650;
   }
 
-  // the hours either side of this one (further ahead while the timeline plays), fetched before they are asked for
+  // the hours either side of this one (further ahead while the day plays), fetched before they are asked for
   prefetch() {
-    const L = this.app.layers;
-    if (this.amb || !L?.steps?.length || !this.p) return;
-    const n = L.steps.length;
-    for (const d of this.app.playing ? [1, 2, 3, 4, 5] : [1, -1, 2, -2]) {
-      const st = L.steps[this.app.playing ? (L.index + d) % n : L.index + d];
-      if (!st) continue;
-      const pl = plan(this.app, st.time.getTime() / 1000, this.p.lat, this.p.lon, { source: this.source, blocked: this.blocked });
+    if (this.amb || !this.p || this.t == null) return;
+    const base = this.lapse ? this.free : this.t;
+    for (const d of this.lapse ? [1, 2, 3, 4, 5, 6] : [1, -1, 2, -2]) {
+      const pl = plan(this.app, base + d * 3600, this.p.lat, this.p.lon, { source: this.source, blocked: this.blocked });
       for (const id of new Set(frameIds(pl, this.p.lat, this.p.lon))) if (!this.frames.has(id)) this.loader.get(id, false).then((f) => this.got(f), () => {});
     }
+  }
+
+  // playing the day: the time runs on at so many seconds a second, clouds and light with it, and waits where the
+  // next hour's clouds aren't in yet
+  stepLapse(now, dt) {
+    const L = this.lapse;
+    if (!L) return false;
+    L.hi ??= this.timeRange()[1];
+    const t = Math.min(this.free + dt * L.rate, L.hi);
+    const pl = plan(this.app, t, this.p.lat, this.p.lon, { source: this.source, blocked: this.blocked });
+    const [a, b] = frameIds(pl, this.p.lat, this.p.lon);
+    if (!this.frames.has(a) || !this.frames.has(b)) {
+      if (!L.wait) { L.wait = now; this.playBtn.classList.add("buffering"); for (const id of new Set([a, b])) if (!this.frames.has(id)) this.loader.get(id).then((f) => this.got(f), () => { if (this.lapse === L) this.stopLapse(); }); }
+      if (now - L.wait > 20000) this.stopLapse();
+      return true;
+    }
+    if (L.wait) { L.wait = 0; this.playBtn.classList.remove("buffering"); }
+    if (Math.floor(t / 3600) !== Math.floor(this.free / 3600)) this.prefetch();
+    this.free = this.t = this.tDisp = t;
+    this.tAnim = null; this.vanish = null; this.loading = false;
+    this.plan = pl;
+    this.want = { a, b, mix: pl.mix };
+    const D = this.display;
+    D.A = a; D.B = b; D.mix = a === b ? 0 : pl.mix; D.morph = null;
+    this.onShown(false);
+    if (t >= L.hi) this.stopLapse();
+    return true;
   }
 
   // For the timeline's play loop: resolves when the sky for that time is loaded (or can't be) ...
@@ -440,7 +512,7 @@ export class SkyView {
     const pair = W.b !== W.a && W.mix > 0.002;
     const ta = this.best(W.a), tb = pair ? this.best(W.b) : ta;
     if (!ta || !tb) return false;
-    const playing = !!this.app.playing;
+    const playing = false;
     // (while the timeline plays, each step's change takes the whole step, so the motion never pauses)
     const go = (from, to, dur = this.morphMs()) => { D.morph = { t0: now, dur: Math.max(1, playing ? dur : dur * Math.max(0.4, Math.abs(to - from))), from, to, linear: playing }; };
     if (!D.A) {
@@ -460,6 +532,7 @@ export class SkyView {
       }
     } else if (D.A === ta && D.B === tb) {
       if (Math.abs(D.mix - W.mix) < 0.004) return false;
+      if (this._creeping && Math.abs(D.mix - W.mix) < 0.05) { D.mix = W.mix; return false; }       // (the still view's next picture takes it up)
       go(D.mix, W.mix);
     } else if (D.A === tb && D.B === ta && D.mix > 0.002) {
       D.A = ta; D.B = tb; D.mix = 1 - D.mix;
@@ -530,7 +603,8 @@ export class SkyView {
       let w = fa ? bandWind(fa, b) : [0, 0];
       if (fb && fb !== fa && mix > 0.002) { const w2 = bandWind(fb, b); w = [lerp(w[0], w2[0], mix), lerp(w[1], w2[1], mix)]; }
       const sp = Math.hypot(w[0], w[1]);
-      d.vx = w[0] * dt * DRIFT / 1000; d.vy = w[1] * dt * DRIFT / 1000;
+      d.sx = w[0] * DRIFT / 1000; d.sy = w[1] * DRIFT / 1000; d.sr = sp * DRIFT / 1000;      // km a second
+      d.vx = d.sx * dt; d.vy = d.sy * dt;
       d.x = (d.x + d.vx + WRAP) % WRAP; d.y = (d.y + d.vy + WRAP) % WRAP;
       d.run = (d.run + sp * dt * DRIFT / 1000) % WRAP;
       // the way the wind blows (cirrus is combed along it), turning gradually
@@ -549,7 +623,7 @@ export class SkyView {
   }
 
   // ---------------------------------------------------------------- environment (sun, moon, light)
-  env() {
+  env(cam = this.lastCam) {
     const t = new Date((this.tDisp ?? this.t) * 1000);
     const { lat, lon } = this.p;
     const sun = A.sun(t, lat, lon), moon = A.moon(t, lat, lon);
@@ -563,17 +637,6 @@ export class SkyView {
     const lightEl = useSun ? sun.el : moon.el;
     const tint = useSun ? [1, 1, 1] : [0.74, 0.84, 1.0];
     const lightI = useSun ? 1 : MOONLIGHT * moonUp * smooth(-7.5, -10.5, sun.el);
-    const lut = new Float32Array(64 * 4);
-    for (let i = 0; i < 64; i++) {
-      const c = A.sunlight(lightEl, (i / 63) * 20);
-      lut.set([c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], 1], i * 4);
-    }
-    const sunCol = A.sunlight(sun.el, elev + (this.camZ || 0));
-    const golden = smooth(-6, 1, sun.el) * (1 - smooth(4, 16, sun.el));
-    const glow = this.cityGlow ?? 0.2;
-    const moonK = MOONLIGHT * moonUp * night;
-    // airglow, and a town's light in the air above it
-    const nightAir = [1.0e-5, 1.3e-5, 2.2e-5].map((x, i) => (x + [9e-5, 5e-5, 2.2e-5][i] * glow) * night);
     const sfc = this.cur?.head.sfc || {};
     // How far you can see along the ground follows the humidity there: about 180 km in dry air, 60 km at
     // 70 %, under 20 km when it is nearly saturated. (Real ranges on the horizon deserve honest air.)
@@ -588,7 +651,20 @@ export class SkyView {
     const dtH = Math.min(1, (nowMs - (this._hazeAt || 0)) / 600);
     this._haze = this._haze == null || !this._hazeAt ? hazeLow : lerp(this._haze, hazeLow, dtH);
     this._hazeAt = nowMs;
-    const mie = Math.round(clamp(0.55 + 0.75 * this._haze, 0.6, 2.2) * 20) / 20;
+    // (the same haze seen looking up: it is what makes a real sky glow instead of going navy, whitens the
+    // horizon and reddens the setting sun)
+    const mie = Math.round(clamp(3 + 12 * this._haze, 4, 26) * 2) / 2;
+    const lut = new Float32Array(64 * 4);
+    for (let i = 0; i < 64; i++) {
+      const c = A.sunlight(lightEl, (i / 63) * 20, mie);
+      lut.set([c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], 1], i * 4);
+    }
+    const sunCol = A.sunlight(sun.el, elev + (this.camZ || 0), mie);
+    const golden = smooth(-6, 1, sun.el) * (1 - smooth(4, 16, sun.el));
+    const glow = this.cityGlow ?? 0.2;
+    const moonK = MOONLIGHT * moonUp * night;
+    // airglow, and a town's light in the air above it
+    const nightAir = [0.55e-5, 1.15e-5, 2.1e-5].map((x, i) => (x + [8e-5, 4.4e-5, 2.0e-5][i] * glow) * night);
     // Exposure, the way an eye or a camera sets it: by how bright the sky is. Set for a sunlit cloud top to
     // just reach white by day, it opens up as the light goes (not quite keeping pace: dusk looks like dusk)
     // so that the afterglow, a moonlit night and a starry one are all seen, each darker than the last.
@@ -596,21 +672,35 @@ export class SkyView {
     const sky = this.r.skyBrightness(mie, hEye < 0.25 ? 0.02 : Math.min(12, 2 ** Math.round(Math.log2(hEye))));
     const lum = sky(sun.el) + moonK * sky(moon.el) + 0.2126 * nightAir[0] + 0.7152 * nightAir[1] + 0.0722 * nightAir[2];
     // (down to deep twilight it nearly keeps pace; below that it gives ground, and night is dark)
-    const open = lum > DUSK_SKY ? Math.pow(DAY_SKY / lum, 0.85) : Math.pow(DAY_SKY / DUSK_SKY, 0.85) * Math.pow(DUSK_SKY / lum, 0.25);
+    const open = lum > DUSK_SKY ? Math.pow(DAY_SKY / lum, OPENS) : Math.pow(DAY_SKY / DUSK_SKY, OPENS) * Math.pow(DUSK_SKY / lum, 0.25);
     // Under cloud, from the ground, there is no sky to go by: the eye adapts to the cloud base itself, which
     // is what the cloud lets through of the sun and of the sky above it. A stratus deck then shows light
     // grey, a deep rain cloud a darker one, the belly of a storm darker still, but none of them black.
+    const snowing = this.cur?.head.precip?.kind === "snow";
+    const snow = (sfc.t2m != null && sfc.t2m < 272.5 && (snowing || Math.abs(lat) > 40)) ? (snowing ? 0.75 : 0.35) : 0;
     const oc = this.overcast();
     const lightLum = (0.2126 * lut[0] + 0.7152 * lut[1] + 0.0722 * lut[2]) * lightI;
     const falling = lightLum * Math.max(Math.sin(lightEl * DEG), 0.03) + Math.PI * lum / 3.8;      // on the cloud tops (the dome is about a quarter as bright as the low sky that lum measures)
     const deckLum = Math.max(falling * oc.deck / Math.PI, 1e-9);
-    const shown = clamp(0.24 * Math.pow(oc.deck / 0.3, 0.3), 0.07, 0.28);        // how bright that base should come out
-    let dull = clamp(Math.pow(shown / deckLum / (EXPOSURE * Math.pow(DAY_SKY / lum, 0.85)), (1 - oc.open) * (this.grounded || 0)), 1, 40);
+    // how bright that base should come out (over snow, which throws the light back up, brighter)
+    const shown = clamp(0.29 * Math.pow(oc.deck / 0.3, 0.16), 0.12, 0.33) * (1 + 0.55 * snow);
+    let dull = clamp(Math.pow(shown / deckLum / (EXPOSURE * Math.pow(DAY_SKY / lum, OPENS)), (1 - oc.open) * (this.grounded || 0)), 1, 40);
     // (by day and through dusk; a clouded night stays a dark one)
     dull = Math.min(dull, lerp(3, 40, clamp(Math.log10(lum / DUSK_SKY), 0, 1)));
-    const exposure = Math.min((this.tune?.exposure ?? EXPOSURE) * open * dull, 400);
-    const snowing = this.cur?.head.precip?.kind === "snow";
-    const snow = (sfc.t2m != null && sfc.t2m < 272.5 && (snowing || Math.abs(lat) > 40)) ? (snowing ? 0.75 : 0.35) : 0;
+    // (looking away from a sun that is well up, an eye opens a little more: that half of the sky is the deeper blue)
+    const off = cam?.fwd ? Math.acos(clamp(cam.fwd[0] * sunDir[0] + cam.fwd[1] * sunDir[1] + cam.fwd[2] * sunDir[2], -1, 1)) / DEG : 0;
+    const away = 1 + 0.28 * smooth(55, 140, off) * smooth(3, 14, sun.el) * oc.open * (this.grounded || 0);
+    // (and looking at a low sun through a narrow window, a phone held upright, it stops down: a wide view has blue
+    // sky in it to go by, a narrow one is mostly glare)
+    const wide = cam?.proj ? 2 * Math.atan(1 / cam.proj[0]) / DEG : 90;
+    const glare = 1 - 0.36 * (1 - smooth(34, 72, wide)) * (1 - smooth(14, 44, off)) * smooth(-1, 5, sun.el) * (1 - smooth(20, 40, sun.el)) * oc.open * (this.grounded || 0);
+    const exposure = Math.min((this.tune?.exposure ?? EXPOSURE) * open * dull * away * glare, 400);
+    // the lowest deck that closes the sky, as it is seen where the weather's box ends
+    const deckL = (this.cur?.head.layers || []).find((l) => l.cover > 0.85 && l.base / 1000 > (this.altNow || 0) + 0.1);
+    const lid = deckL && this.grounded > 0.98 ? [smooth(0.86, 0.96, deckL.cover) * (1 - smooth(0.6, 0.85, oc.deck)) * smooth(0, 6, sun.el), (deckL.base / 1000 - (this.altNow || 0)) / 58, 0.72 * deckLum] : null;
+    // (and under cloud a white balance for cloud: its light is grey to the eye, not blue)
+    const grey = (1 - oc.open) * (this.grounded || 0);
+    const wb = WHITE.map((x, i) => x * lerp(1, [1.07, 1.0, 0.89][i], grey));
     // equatorial -> local sky, for the stars (and back, for the Milky Way)
     const d = t.getTime() / 86400000 + 2440587.5 - 2451545.0;
     const lst = (((280.46061837 + 360.98564736629 * d) % 360) + lon) * DEG;
@@ -637,15 +727,80 @@ export class SkyView {
     }
     return {
       light: useSun ? sunDir : moonDir, lightI, sunDir, sunCol, moonDir,
-      moonCol: [0.96, 0.94, 0.9].map((x) => x * 1.25 / exposure), moonIllum: moon.illum, moonK, night, nightAir,
-      cityCol: [1.0, 0.56, 0.24].map((x) => x * glow * 0.2 * night / exposure),
+      // (display colours: the picture's white balance is taken back out of them)
+      moonCol: [0.96, 0.94, 0.9].map((x, i) => x * 1.25 / exposure / WHITE[i]), moonIllum: moon.illum, moonK, night, nightAir,
+      cityCol: [1.0, 0.56, 0.24].map((x, i) => x * glow * 0.2 * night / exposure / WHITE[i]),
       // (lightning is the same flash by day and by night, but an eye adapted to the dark sees it far brighter)
-      flashCol: [0.8, 0.84, 1.0].map((x) => x * 22 * Math.pow(exposure / EXPOSURE, 0.22) / exposure),
+      flashCol: [0.8, 0.84, 1.0].map((x, i) => x / WHITE[i] * 22 * Math.pow(exposure / EXPOSURE, 0.22) / exposure),
       exposure, starGain: 4.2 / exposure, lut, elev, lat, lon, snow, cityGlow: glow, groundAlb: 0.16 + 0.5 * snow,
       starVis: Math.pow(night, 2) * (1 - 0.5 * moonUp), rays: day * 0.9, eq, eqInv, sun, moon, hazeLow: this._haze,
       mie, fill: this.openSky(), stDome: this._stDome, stRim: this._stRim,
-      sunAbove: smooth(-2.5, 2.5, lightEl), ramp: this._ramp, rampKey, grade: 1, golden,
+      lift: 1.45 + 1.9 * (1 - smooth(1, 15, sun.el)), bounce: 0.3 * 4 * oc.open * (1 - oc.open), leak: 0.02 + 0.3 * oc.open, lid, sunAbove: smooth(-2.5, 2.5, lightEl), ramp: this._ramp, rampKey, grade: 1 + 1.7 * golden, golden, wb,
+      planets: this.planetsAt(t), figures: this.figuresOn(),
     };
+  }
+
+  // the planets, worked out again when the time has moved by a minute
+  planetsAt(t) {
+    const key = `${Math.round(t.getTime() / 60000)}|${this.p.lat}|${this.p.lon}`;
+    if (this._plKey !== key) { this._plKey = key; this._planets = A.planets(t, this.p.lat, this.p.lon); }
+    return this._planets;
+  }
+
+  // how far the constellation figures have faded in
+  figuresOn() {
+    const want = this.prefs?.skyFigures ? 1 : 0, now = performance.now();
+    this._fig ??= want;
+    if (want && !this.r.figures) this.loadFigures();
+    if (this._fig !== want) {
+      const d = Math.min(0.1, (now - (this._figAt || now)) / 700);
+      this._fig = want > this._fig ? Math.min(1, this._fig + d) : Math.max(0, this._fig - d);
+      this.dirty = true;
+    }
+    this._figAt = now;
+    return this._fig;
+  }
+
+  async loadFigures() {
+    this._figs ||= fetch("/data/constellations.json").then((x) => x.json()).then((d) => {
+      const out = [];
+      for (const l of d.lines) for (let i = 0; i + 3 < l.length; i += 2) {
+        const a = A.equatorial(l[i] / 10, l[i + 1] / 10), b = A.equatorial(l[i + 2] / 10, l[i + 3] / 10);
+        out.push(...a, 0, ...b, 1);
+      }
+      this.figureNames = d.names.map(([name, en, ra, dec, rank]) => ({ name, en, ra: ra / 10, dec: dec / 10, rank }));
+      this.r.setFigures(new Float32Array(out));
+      this.dirty = true;
+    }).catch(() => { this._figs = null; });
+    return this._figs;
+  }
+
+  // Rain and snow round the viewer: what the weather says is reaching the ground here (or falling past this
+  // height, from below the cloud), as the share of places in the air that hold a drop or a flake
+  falling(now) {
+    const hd = this.cur?.head, F = this._falling ||= { rain: 0, snow: 0, wind: [0, 0], t: 0 };
+    const dt = Math.min(0.1, (now - (this._fallAt || now)) / 1000);
+    this._fallAt = now;
+    let rain = 0, snow = 0;
+    if (hd && this.grounded > 0.98 && !this.vanish && this.appear.v > 0.5) {
+      const wc = hd.precip?.wc || 0, kind = hd.precip?.kind;
+      const up = (this.camZ || 0) - this.groundAt(0, 0);
+      const solid = (hd.layers || []).filter((L) => L.cover > 0.3), wet = solid.filter((L) => L.precip || L.genus === "Ns" || L.genus === "Cb");
+      const base = Math.min(2.5, ...(wet.length ? wet : solid).map((L) => L.base / 1000));
+      const below = 1 - smooth(base - 0.2, base + 0.5, up);
+      const mm = wc > 0 ? (kind === "snow" ? wc * 3.6 : Math.pow(wc / 0.072, 1 / 0.88)) : 0;
+      const k = mm > 0.02 ? clamp(0.10 + 0.17 * Math.log2(1 + mm * 1.6), 0.08, 0.85) * below : 0;
+      const T = (hd.profile?.t?.[Math.max(0, Math.round(up / 0.4))] ?? 280) - 273.15;
+      const frozen = kind === "snow" ? 1 : up > 0.1 ? 1 - smooth(-1, 2, T) : 0;
+      if (kind === "snow" || kind === "rain") { rain = k * (1 - frozen); snow = Math.min(1, k * 1.15) * frozen; }
+    }
+    const e = 1 - Math.exp(-dt / 0.8);
+    F.rain = lerp(F.rain, rain, e); F.snow = lerp(F.snow, snow, e);
+    if (F.rain < 0.004 && !rain) F.rain = 0;
+    if (F.snow < 0.004 && !snow) F.snow = 0;
+    F.wind = [(hd?.profile?.u?.[1] || 0) * 0.7, (hd?.profile?.v?.[1] || 0) * 0.7];
+    if (this._motion) F.t = (F.t + dt) % 3600;
+    return F;
   }
 
   // how much of the sky is open (not under cloud) around the point: 1 clear, 0 under an overcast
@@ -663,6 +818,14 @@ export class SkyView {
     const a = this.frames.get(D?.A)?.overhead, b = this.frames.get(D?.B)?.overhead || a;
     const m = b && b !== a ? D.mix || 0 : 0;
     const t = a ? { open: lerp(a.open, b.open, m), deck: lerp(a.deck, b.deck, m) } : { open: 1, deck: 1 };
+    // (a veil of high cloud is part of a bright sky, not a lid on it)
+    t.open = 1 - (1 - t.open) * (1 - smooth(0.30, 0.62, t.deck));
+    // (from above a cloud, it is not overhead)
+    const up = this.altNow || 0;
+    if (up > 0.05) {
+      const L = this.cur?.head.layers || [], lo = Math.min(20, ...L.map((l) => l.base / 1000)), hi = Math.max(0, ...L.filter((l) => l.cover > 0.4).map((l) => l.top / 1000));
+      t.open = lerp(t.open, 1, smooth(lo, Math.max(hi, lo + 0.3), up));
+    }
     const o = this._over ||= { ...t };
     o.open = lerp(o.open, t.open, 0.05); o.deck = lerp(o.deck, t.deck, 0.05);
     return { open: clamp(o.open, 0, 1), deck: clamp(o.deck, 0.004, 1) };
@@ -712,14 +875,28 @@ export class SkyView {
     return clamp((me - this.dem.elev) / 1000, -1.5, 1.5) * (this.relief ?? 1);
   }
 
-  // Side view framing. At true scale the ground sits just above the timeline and 52,000 ft just under the
-  // header: the whole screen spans a little more than that, centred so those two land where they should.
+  // How high the side view reaches: to a little over the tallest cloud anywhere in it, so a sky of low cumulus
+  // fills the frame as well as a thunderstorm does (52,000 ft at most). It glides when the weather changes.
+  stepSideTop(now) {
+    const f = this.cur;
+    let want = this.sideTop ?? 16.25;
+    if (f?.bands) { const top = Math.max(2.4, ...f.bands.map((b) => b[1])); want = clamp(top * 1.22 + 1.1, 5.6, 16.25); }
+    const dt = Math.min(0.1, (now - (this._topAt || now)) / 1000);
+    this._topAt = now;
+    if (this.sideTop == null || reducedMotion() || this.intro) this.sideTop = want;
+    else if (Math.abs(want - this.sideTop) > 0.01) { this.sideTop = lerp(this.sideTop, want, 1 - Math.exp(-dt / 0.45)); this.dirty = true; }
+  }
+
+  // Side view framing. At true scale the ground sits just above the timeline and the top of the weather just
+  // under the header: the whole screen spans a little more than that, centred so those two land there.
   sideParams(k) {
     const W = this.r.W / this.r.dpr, Hh = this.r.H / this.r.dpr;
     const aspect = W / Hh;
     const mob = W < 760;
-    const top = (mob ? 58 : 62) / Hh, bot = (this.amb ? 24 : mob ? 100 : 112) / Hh;
-    const z0 = -0.35, z1 = 16.25;
+    // (between the title and the day strip, whatever they measure)
+    const bare = this.amb || document.body.classList.contains("sky-bare"), day = this.dayEl?.offsetHeight || 150;
+    const top = (bare ? 20 : mob ? 96 : 84) / Hh, bot = (bare ? 24 : day + (mob ? 128 : 26)) / Hh;
+    const z0 = -0.35, z1 = this.sideTop ?? 16.25;
     const Hfull = (z1 - z0) / Math.max(0.3, 1 - top - bot);
     const W0 = Hfull * aspect;
     const Wt = W0 * Math.pow(Math.max(100 / W0, 1.0), k);
@@ -762,9 +939,23 @@ export class SkyView {
     return { pos, fwd, right, up, view, proj, fov: q.fov };
   }
 
+  // how high over the ground the eye is (km)
+  eyeAt() { return EYE + (this.altNow || 0); }
+
+  // The woods to draw: only from low down in the ground view (from the side view's distance, or from a mile up,
+  // a tree is less than a pixel). Conifers where it is cold: far north, or high up.
+  woods() {
+    if (!(this.grounded > 0.98) || this.relief < 0.98 || !this.dem) return null;
+    const up = (this.camZ || 0) - this.groundAt(0, 0);
+    if (up > 1.4) return null;
+    const cold = Math.abs(this.p.lat) + (this.dem.elev || 0) / 110 > 50;
+    return { height: cold ? 0.021 : 0.018, cone: cold ? 1 : 0, far: Math.min(6, 2.6 + up * 6) };
+  }
+
   camera(now) {
     const aspect = this.r.W / this.r.H;
     let c, cut = [0, 1, -1e4, 0], stylize = 0, refDist = 30, grounded = 0;
+    this.stepSideTop(now);
     const k = this.view.zoom;
     const side = this.sideParams(k);
     const tilt = this.tilt || { yaw: 0, pitch: 0 };
@@ -803,7 +994,7 @@ export class SkyView {
       // the camera's own up (not world up, which runs out near the zenith; a fixed stand-in for it there
       // turned the picture over as soon as you looked past about 84 degrees)
       const hint = camUp(fwd, hd);
-      const pos = [0, 0, this.groundAt(0, 0) + 0.0018];
+      const pos = [0, 0, this.groundAt(0, 0) + this.eyeAt(now)];
       const fov = this.view.fov * DEG;
       const g = { pos, fwd, right: norm(cross(fwd, hint)), up: [0, 0, 1], view: M4.lookDir(pos, fwd, hint), proj: M4.persp(fov, aspect, 0.001, 900, 0), fov };
       if (this.modeAnim && c) {
@@ -812,7 +1003,7 @@ export class SkyView {
         const w = toGround ? u : 1 - u;
         const pos2 = c.pos.map((x, i) => lerp(x, g.pos[i], w));
         // once the cut-away closes the flight is over real country: stay above it
-        if (w > 0.3) pos2[2] = Math.max(pos2[2], this.groundAt(pos2[0], pos2[1]) + 0.0018 + 0.15 * (1 - w));
+        if (w > 0.3) pos2[2] = Math.max(pos2[2], this.groundAt(pos2[0], pos2[1]) + EYE + 0.15 * (1 - w));
         const fwd2 = norm(c.fwd.map((x, i) => lerp(x, g.fwd[i], w)));
         const fov2 = lerp(c.fov, g.fov, w);
         const hint2 = camUp(fwd2, hd);
@@ -862,7 +1053,6 @@ export class SkyView {
     const idleMin = (now - this.lastInteract) / 60000;
     const idleStop = this.amb ? Infinity : this.r.lowPower ? 5 : onBattery() ? 10 : 30;
     const motion = !reducedMotion() && idleMin < idleStop;
-    if (this._motion && !motion) this.settled = 0;      // (draw the still picture out before stopping)
     this._motion = motion;
     const dt = this.lastNow ? Math.min(0.25, (now - this.lastNow) / 1000) : 0;
     let busy = !this.r.ready;
@@ -871,13 +1061,16 @@ export class SkyView {
       if (now - this.intro.t0 >= this.intro.dur) this.intro = null;
     }
     if (this.modeAnim) busy = true;
-    const rising = this.stepRelief(now);
-    if (rising) busy = true;
-    const changed = this.updateDisplay(now);
+    const rising = this.stepRelief(now), turning = this.stepTurn(now), climbing = this.stepAlt(now, dt);
+    if (rising || turning || climbing) busy = true;
+    if (this.stepLapse(now, dt)) busy = true;
+    const landing = this.r.stepLand(reducedMotion() ? 9 : dt);          // (the pictures of the land fading in)
+    const changed = this.updateDisplay(now) || this.fresh || landing;
+    this.fresh = false;
     if (changed || this.display.morph || this.vanish) busy = true;
     if (this.tAnim) {
       const a = this.tAnim, u = clamp((now - a.t0) / a.dur, 0, 1);
-      this.tDisp = lerp(a.from, a.to, this.app.playing ? u : hermite(u));
+      this.tDisp = lerp(a.from, a.to, hermite(u));
       if (u >= 1) this.tAnim = null;
       busy = true;
     }
@@ -905,18 +1098,17 @@ export class SkyView {
     if (fl.active) busy = true;
     // ambient frame rate: slower on phones and unplugged laptops, slower still when nobody has touched it for a while
     const ambientFps = this.r.lowPower ? (idleMin > 2 ? 12 : 20) : onBattery() ? (idleMin > 2 ? 15 : 24) : (idleMin > 10 ? 20 : 30);
-    // a still picture is drawn out (the 2x2 cycle coming round) and then nothing: before, with motion off,
-    // the loop kept asking for every display frame without ever drawing or stopping
-    const due = busy || interacting || this.dirty || (motion ? now - (this.lastDraw || 0) >= 1000 / ambientFps - 2 : (this.settled || 0) <= 24);
+    // with motion off, the picture is drawn out to its finest (the renderer says when) and then nothing
+    const due = busy || interacting || this.dirty || (motion ? now - (this.lastDraw || 0) >= 1000 / ambientFps - 2 : !this.r.settled);
     if (due) {
       this.dirty = false;
       try {
         // with nothing loaded yet the empty sky still draws, so the swoop happens
         this.draw(now, {
-          moving: interacting || !!this.intro || !!this.modeAnim || rising,
+          moving: interacting || !!this.intro || !!this.modeAnim || rising || turning || climbing,
           // (lightning isn't a change to the picture being built up: its light is added on top, frame by frame,
           // so a flash no longer jolts the build-up into following every frame, with the grain that brought)
-          dataChanged: !!this.display.morph || changed || !!this.vanish || (this.appear.t0 && this.appear.v < 1) || !!this.tAnim,
+          dataChanged: !!this.display.morph || changed || !!this.vanish || (this.appear.t0 && this.appear.v < 1) || !!this.tAnim || !!this.lapse,
           flashes: fl.lights, bolts: fl.bolts,
         });
         this.fails = 0;
@@ -930,10 +1122,9 @@ export class SkyView {
       if (this.display.A) this.adapt(now, busy || interacting);
       this.lastDraw = now;
     }
+    this.renderTime();
     this.lastNow = now;
-    const still = !motion && !busy && !interacting && !this.dirty && this.settled > 24;
-    this.settled = due ? (this.settled || 0) + 1 : this.settled;
-    if (busy || interacting) this.settled = 0;
+    const still = !motion && !busy && !interacting && !this.dirty && this.r.settled;
     if (!still || this.intro) this.raf = requestAnimationFrame((t) => this.frame(t));
   }
 
@@ -941,8 +1132,9 @@ export class SkyView {
     // opened from a link while the app was still starting: the sky is what shows, so lift the splash
     if (!this.splashGone) { this.splashGone = true; const sp = document.getElementById("splash"); if (sp && !sp.classList.contains("gone")) { sp.classList.add("gone"); setTimeout(() => sp.remove(), 1400); } }
     const cam = this.camera(now);
-    const e = this.env();
+    const e = this.env(cam);
     e.starVis *= cam.starFade;
+    this._starry = e.starVis;
     this.r.setSunLUT(e.lut);
     // what is showing: this place's clouds, or the last place's on their way out
     const V = this.vanish;
@@ -956,7 +1148,10 @@ export class SkyView {
     const occ = new Uint8Array(NZ);
     if (fa) for (let k = 0; k < NZ; k++) occ[k] = fa.filled[k] | (two ? fb.filled[k] : 0);
     const adv = two ? this.flowFor(fa, fb, bands) : null;
-    const dt = !reducedMotion() && this._driftAt ? Math.min(0.12, (now - this._driftAt) / 1000) : 0;
+    const step = this._driftAt ? Math.min(0.12, (now - this._driftAt) / 1000) : 0;
+    const drifting = !!this._motion && !this.held;
+    const dt = drifting ? step : 0;
+    this.clock += step;
     this._driftAt = now;
     const drift = this.stepDrift(dt, bands, fa, two ? fb : null, D.mix);
     const appear = V ? 1 - hermite(clamp((now - V.t0) / V.dur, 0, 1)) : this.appear.v;
@@ -973,26 +1168,29 @@ export class SkyView {
     }
     this.lastCam = cam;
     const s = {
-      cam, env: e, moving, dataChanged, zOff: this.zOff(),
+      cam, env: e, moving, dataChanged, woods: this.woods(), zOff: this.zOff(), clock: this.clock, rate: drifting ? 1 : 0,
       weather: {
         a: D.A, b: D.B || D.A, mix: two ? D.mix : 0, adv, occ, appear, mammatus: mam, bands, drift,
-        rise: this.rise, evo: this.evo, fall: this.fall, ext: this.tune?.ext ?? 1, morphing: !!D.morph,
+        rise: this.rise, evo: this.evo, fall: this.fall, rates: { rise: RISE, evo: EVOLVE, fall: FALL }, ext: this.tune?.ext ?? 1, morphing: !!D.morph,
       },
       ground: { relief: this.relief, curve: this.curve || 0 },
-      flashes, bolts,
+      flashes, bolts, fall: this.falling(now), easy: now - this.lastInteract > 20000 || this.r.lowPower || onBattery(),
     };
     this.lastState = s;
     this.r.render(s, now);
     this.placeOverlay(cam);
+    this.placeMarks(cam);
   }
 
-  // draw a few more frames right now (a still picture needs the 2x2 cycle to come round)
-  settle(n = 8) {
-    for (let i = 0; i < n; i++) {
-      const fl = this.storm.frame(performance.now());
-      this._driftAt = performance.now();      // (the same moment, drawn again: the clouds don't move on meanwhile)
-      this.draw(performance.now(), { moving: false, dataChanged: false, flashes: fl.lights, bolts: fl.bolts });
-    }
+  // this moment drawn out in full right now, the clouds held where they are
+  settle(rays = 32) {
+    this.held = true;
+    this.r.stepLand(9);
+    this._over = this._open = this._haze = null;          // (what an eye would take a moment to get used to)
+    this._driftAt = performance.now();
+    this.draw(performance.now(), { moving: false, dataChanged: false, flashes: [], bolts: [] });
+    this.r.still(this.lastState, rays);
+    this.held = false;
   }
 
   // Keep the frame time in budget by trading cloud resolution: rarely, and on firm evidence. (It used to step
@@ -1013,10 +1211,12 @@ export class SkyView {
     this._fast = fast ? (this._fast || 0) + 1 : 0;
     const since = now - (this._scaledAt || 0);
     if (this._slow >= 2 && since > 3000) {
-      this.r.setScale(this.r.scale - 0.07);
+      if (this.r.scale > 0.36) this.r.setScale(this.r.scale - 0.07);
+      else if (this.r.setDetail(this.r.detail - 1)) { this.r.setScale(0.5); keepDetail(this.r.detail); }       // (clouds as coarse as they go: the whole picture, then)
       this._scaledAt = now; this._slow = 0; this.pace = 16.7;
     } else if (this._fast >= 3 && since > 9000) {
-      this.r.setScale(this.r.scale + 0.04);
+      if (this.r.scale < 0.88) this.r.setScale(this.r.scale + 0.04);
+      else if (this.r.detail < 2 && !this._raised) { this._raised = true; this.r.setDetail(this.r.detail + 1); this.r.setScale(0.5); keepDetail(this.r.detail); }
       this._scaledAt = now; this._fast = 0;
     }
   }
@@ -1077,19 +1277,24 @@ export class SkyView {
   }
 
   onTap(e) {
-    this.card?.remove();
-    this.card = null;
     if (this.amb) return;
-    this.menu?.classList.remove("open");
-    if (isTouch() && this._lastTap && performance.now() - this._lastTap < 320) this.resetView();
+    if (document.body.classList.contains("sky-bare")) { this.bare(false); return; }
+    if (this.menu) { this.closeMenu(); return; }
+    clearTimeout(this._tapT);
+    if (isTouch() && this._lastTap && performance.now() - this._lastTap < 320) { this._lastTap = 0; this.closeCard(); this.resetView(); return; }
     this._lastTap = performance.now();
+    // a tap on open sky closes what is open; another says what is there
+    if (this.card) { this.closeCard(); return; }
+    // (the second tap of a double tap mustn't find a card in its way)
+    this._tapT = setTimeout(() => { if (this.isOpen && !this.leaving) this.identify(e.clientX, e.clientY); }, isTouch() ? 330 : 0);
   }
 
   dragBy(dx, dy) {
     const fovY = this.view.mode === "ground" ? this.view.fov : lerp(14, 46, this.view.zoom);
     const degPerPx = fovY / (this.r.H / this.r.dpr);
+    this.turn = null;
     this.view.heading -= dx * degPerPx * (this.view.mode === "ground" ? 1 : 1.6);
-    if (this.view.mode === "ground") this.view.look = clamp(this.view.look + dy * degPerPx, -8, 88);
+    if (this.view.mode === "ground") this.view.look = clamp(this.view.look + dy * degPerPx, lerp(-10, -80, smooth(0.05, 0.6, this.altNow || 0)), 88);
     else this.view.pitchU = clamp(this.view.pitchU + dy * degPerPx * 0.9, -2, 45);
     this.dirty = true;
   }
@@ -1109,149 +1314,21 @@ export class SkyView {
   }
 
   resetView() {
-    this.view.zoom = 0; this.view.pitchU = 0; this.view.look = 22; this.view.fov = 74;
-    this.view.heading = this.defaultHeading();
+    this.view.zoom = 0; this.view.pitchU = 0;
+    this.turnTo(this.defaultHeading(), (this.altNow || 0) > 0.3 ? -4 : 18, 74, 700);
     this.dirty = true;
-    this.kick();
   }
 
   setMode(mode) {
     if (mode === this.view.mode) return;
     this.modeAnim = { t0: performance.now(), dur: reducedMotion() ? 10 : 1100, to: mode };
     this.view.mode = mode;
-    if (mode === "ground") { this.view.look = 24; this.view.fov = 74; }
-    this.app.savePref("skyView", mode);
-    this.ui?.classList.toggle("ground", mode === "ground");
+    if (mode === "ground") { this.view.look = 20; this.view.fov = 74; }
+    else { this.alt = 0; this.altNow = 0; this.altAnim = null; }
+    this.app.savePref("skyFrom", mode);
+    this.syncMode();
     this.r.reset = true;
     this.kick();
-  }
-
-  // ---------------------------------------------------------------- overlay (ruler, layers, compass)
-  buildUI() {
-    const hu = units().height === "m";
-    this.titleEl = h("div", { class: "sky-title glass" }, h("b", {}, ""), h("small", {}, ""));
-    this.srcBtn = h("button", { class: "sky-src glass", title: "Where this sky comes from" });
-    this.moreBtn = h("button", { class: "iconbtn glass", "aria-label": "Sky options", title: "Sky options", html: icon("more", 20) });
-    this.ruler = h("div", { class: "sky-ruler", "aria-hidden": "true" });
-    this.layersEl = h("div", { class: "sky-layers" });
-    this.windEl = h("div", { class: "sky-winds", "aria-hidden": "true" });
-    this.obsEl = h("div", { class: "sky-obs", "aria-hidden": "true" });
-    this.compassEl = h("button", { class: "sky-compass glass", title: "Face the default way", "aria-label": "Compass", onclick: () => this.resetView() }, h("i", {}), h("span", {}, "N"));
-    this.statusEl = h("div", { class: "sky-status" });
-    this.groundList = h("div", { class: "sky-glist glass" });
-    this.ui = h("div", { class: `sky-ui${this.view.mode === "ground" ? " ground" : ""}` },
-      h("header", { class: "sky-head" }, this.titleEl, h("div", { class: "spacer" }), this.srcBtn, this.moreBtn),
-      this.ruler, this.layersEl, this.windEl, this.obsEl, this.compassEl, this.statusEl, this.groundList);
-    document.getElementById("ui").append(this.ui);
-    this.exitFab = h("div", { class: "fab glass sky-exit" },
-      h("button", { "aria-label": "Close sky view", title: "Back to the map (Esc)", html: icon("x", 20), onclick: () => this.exit() }));
-    document.getElementById("ui").append(this.exitFab);
-    // ruler ticks: every 1,000 ft (labels every 5,000) or every 500 m (labels every 2 km)
-    this.ticks = [];
-    const step = hu ? 500 : 304.8, lab = hu ? 2000 : 1524;
-    for (let m = 0; m <= 16000 + 1; m += step) {
-      const major = Math.abs(m / lab - Math.round(m / lab)) < 1e-6;
-      const txt = major ? (hu ? `${m / 1000} km` : `${Math.round(m / 0.3048).toLocaleString()} ft`) : "";
-      const el = h("div", { class: `tick${major ? " major" : ""}` }, txt ? h("span", {}, m === 0 ? (hu ? "0 m" : "0 ft") : txt) : null);
-      this.ruler.append(el);
-      this.ticks.push({ el, z: m / 1000 });
-    }
-    if (!hu) {
-      const el = h("div", { class: "tick top" }, h("span", {}, "52,000 ft"));
-      this.ruler.append(el);
-      this.ticks.push({ el, z: 52000 * 0.3048 / 1000 });
-    }
-    this.frzEl = h("div", { class: "sky-frz" }, h("span", {}, ""));
-    this.ruler.append(this.frzEl);
-    this.colEl = h("div", { class: "sky-col" });
-    this.ruler.append(this.colEl);
-    this.moreBtn.addEventListener("click", () => this.toggleMenu());
-    this.srcBtn.addEventListener("click", () => this.toggleMenu(true));
-    this.bindInput();
-    this.renderTitle();
-  }
-
-  renderTitle() {
-    if (!this.titleEl || !this.p) return;
-    const name = this.app.savedPoint?.(this.p)?.name || this.p.name || "this point";
-    this.titleEl.firstChild.textContent = `Sky over ${name}`;
-    const t = new Date((this.t || Date.now() / 1000) * 1000);
-    // the surveyed height when the real terrain is in, else the weather model's idea of it
-    const elev = this.dem?.real && this.dem.key === `real@${this.p.lat},${this.p.lon}` ? this.dem.elev : this.cur?.head.elev;
-    const g = elev != null ? ` · ground ${heightOne(elev)}` : "";
-    this.titleEl.lastChild.textContent = `${when(t)}${g}`;
-    const hd = this.cur?.head;
-    if (hd) {
-      const est = hd.estimated;
-      const res = { hrrr: "3 km", rrfs: "3 km", gfs: "25 km" }[hd.model] || "";
-      this.srcBtn.innerHTML = `${est ? '<i class="est">Estimated</i>' : ""}<b>${hd.source}</b>${res ? `<small>${res}</small>` : ""}${hd.run ? `<small>${hd.run.slice(8, 10)}z</small>` : ""}`;
-      this.srcBtn.classList.toggle("estimated", !!est);
-      this.srcBtn.title = est ? "Estimated: Open-Meteo derives cloud by height from humidity, not from the model's own cloud water." : `${hd.source} cloud water, ice, rain and snow · ${hd.attribution}`;
-      const attr = this.app.attrib;
-      const land = this.dem?.real && this.dem.attribution ? ` · Terrain: ${this.dem.attribution.split(" (")[0]}` : "";
-      if (attr) attr.textContent = `Sky: ${hd.source} · ${hd.attribution}${est ? " · estimated" : ""}${land}`;
-    } else this.srcBtn.innerHTML = "<b>Loading…</b>";
-  }
-
-  renderStatus(msg) {
-    if (!this.statusEl) return;
-    const loadingTxt = this.loading && !this.display.A ? `Condensing ${this.plan?.kind === "model" ? this.plan.model.toUpperCase() : "estimated"} clouds…` : "";
-    const text = msg || loadingTxt;
-    const clear = this.cur && !this.cur.head.layers.length && !this.loading ? "Clear sky" : "";
-    this.statusEl.textContent = text || clear;
-    this.statusEl.classList.toggle("on", !!(text || clear));
-    this.statusEl.classList.toggle("err", !!msg);
-    this.statusEl.classList.toggle("busy", !msg && !!loadingTxt);
-  }
-
-  renderLayers() {
-    const hd = this.cur?.head;
-    if (!this.layersEl) return;
-    if (!hd) {
-      // nothing known about this sky yet
-      this.layerTags = [];
-      this.winds = [];
-      this.frz = null;
-      this.layersEl.replaceChildren();
-      this.windEl.replaceChildren();
-      this.obsEl.replaceChildren();
-      this.frzEl.firstChild.textContent = "";
-      this.groundList.replaceChildren(h("h6", {}, "Overhead"), h("small", { class: "wait" }, "Loading…"));
-      this.card?.remove();
-      this.card = null;
-      this._ovSig = null;
-      this.dirty = true;
-      return;
-    }
-    this.layerTags = hd.layers.map((L) => {
-      const el = h("button", { class: `sky-tag g-${L.genus}`, title: L.name, onclick: (e) => { e.stopPropagation(); this.showLayer(L); } },
-        h("i", {}), h("b", {}, L.name), h("small", {}, heightRange(L.base, L.top)));
-      return { el, L };
-    });
-    this.layersEl.replaceChildren(...this.layerTags.map((x) => x.el));
-    // freezing level from the profile
-    const t = hd.profile.t;
-    let frz = null;
-    for (let k = 1; k < t.length; k++) if (t[k - 1] >= 273.15 && t[k] < 273.15) { frz = (k - 0.5 + (t[k - 1] - 273.15) / (t[k - 1] - t[k]) - 0.5) * 0.25; break; }
-    this.frz = frz;
-    if (this.frzEl) this.frzEl.firstChild.textContent = frz != null ? `0°C  ${heightOne(frz * 1000)}` : "";
-    // wind arrows every 2 km
-    this.winds = [];
-    const wl = [];
-    for (let z = 1; z <= 14; z += 2) {
-      const k = Math.round(z / 0.25 - 0.5);
-      const u = hd.profile.u[k], v = hd.profile.v[k];
-      const spd = Math.hypot(u, v);
-      const el = h("div", { class: "wind" }, h("i", {}), h("span", {}, fmt("wind", spd)));
-      this.winds.push({ el, z, u, v, spd });
-      wl.push(el);
-    }
-    this.windEl.replaceChildren(...wl);
-    // ground view: a compact list
-    this._ovSig = null;
-    this.groundList.replaceChildren(h("h6", {}, "Overhead"), ...(hd.layers.length ? [...hd.layers].reverse().map((L) =>
-      h("button", { class: "row", onclick: () => this.showLayer(L) }, h("i", { class: `g-${L.genus}` }), h("b", {}, L.name), h("small", {}, heightRange(L.base, L.top)))) : [h("small", {}, "Clear sky")]));
-    this.dirty = true;
   }
 
   placeOverlay(cam) {
@@ -1268,21 +1345,16 @@ export class SkyView {
     const sig = `${cam.vp.slice(0, 16).map((x) => x.toFixed(5))}|${W}|${H}|${this.cur?.key}|${this.obs?.length}`;
     if (sig === this._ovSig) return;
     this._ovSig = sig;
+    const fy = this.frz != null ? proj(this.frz).y : -1e4;
     for (const t of this.ticks) {
       const p = proj(t.z);
       t.el.style.transform = `translateY(${p.y.toFixed(1)}px)`;
-      t.el.style.opacity = p.ok && p.y > 54 && p.y < H - 8 ? "" : "0";
+      t.el.style.opacity = p.ok && p.y > 104 && p.y < H - 8 ? "" : "0";
+      if (t.el.firstChild) t.el.firstChild.style.opacity = Math.abs(p.y - fy) < 8 ? "0" : "";      // (its line would strike the number through)
     }
     // boxes [x0, x1, y0, y1] already taken by a label beside the ruler: the freezing level's and the layer
     // tags', which the observed bases' labels then keep clear of (on a phone they all share one narrow strip)
     const taken = [];
-    if (this.frz != null) {
-      const p = proj(this.frz);
-      this.frzEl.style.transform = `translateY(${p.y.toFixed(1)}px)`;
-      this.frzEl.style.display = "";
-      const txt = this.frzEl.firstChild.textContent;
-      if (txt) taken.push([100, 110 + txt.length * 6, p.y - 6, p.y + 4]);
-    } else this.frzEl.style.display = "none";
     const c0 = proj(0), c1 = proj(ZTOP);
     this.colEl.style.transform = `translate(${c0.x.toFixed(1)}px, ${c1.y.toFixed(1)}px)`;
     this.colEl.style.height = `${Math.max(0, c0.y - c1.y).toFixed(1)}px`;
@@ -1300,6 +1372,16 @@ export class SkyView {
       el.style.transform = `translateY(${(y - 18).toFixed(1)}px)`;
       el.style.setProperty("--span", `${Math.max(4, pb.y - pt.y).toFixed(1)}px`);
       el.style.setProperty("--off", `${(pt.y - (y - 18)).toFixed(1)}px`);
+    }
+    // the freezing level, its label beside its line or beyond a tag that stands in the way
+    this.frzEl.style.display = this.frz != null ? "" : "none";
+    if (this.frz != null) {
+      const lab = this.frzEl.firstChild, txt = lab.textContent;
+      this.frzEl.style.transform = `translateY(${fy.toFixed(1)}px)`;
+      if (lab._box?.W !== W) { lab.style.left = ""; lab._box = { W, at: this.frzEl.getBoundingClientRect().left, x: lab.offsetLeft }; }
+      const { at, x } = lab._box, left = taken.reduce((m, b) => (b[2] < fy + 9 && b[3] > fy - 9 ? Math.max(m, b[1] - at + 10) : m), x);
+      lab.style.left = `${left.toFixed(0)}px`;
+      if (txt) taken.push([at + left, at + left + txt.length * 6.3, fy - 7, fy + 6]);
     }
     // wind: arrows turned to how the wind blows across this view (up = away from you)
     const hd = (this.view.heading) * DEG;
@@ -1334,60 +1416,7 @@ export class SkyView {
   placeCompass(cam) {
     const hd = Math.atan2(cam.fwd[0], cam.fwd[1]) / DEG;
     this.compassEl.firstChild.style.transform = `rotate(${(-hd).toFixed(1)}deg)`;
-    this.compassEl.lastChild.textContent = compass(hd);
-  }
-
-  showLayer(L) {
-    this.card?.remove();
-    const hd = this.cur.head;
-    const rows = [
-      ["Base", heightOne(L.base) + (hd.elev > 50 ? ` above the ground (${heightOne(L.base + hd.elev)} above sea level)` : "")],
-      ["Top", heightOne(L.top)],
-      ["Thickness", heightOne(L.top - L.base)],
-      ["Temperature", `${fmt("temp", L.tBase)} at the base, ${fmt("temp", L.tTop)} at the top`],
-      ["Cover", `${Math.round(L.cover * 100)}% of the sky near the point`],
-      ["Made of", { liquid: "Water droplets", mixed: "Water droplets and ice crystals", ice: "Ice crystals" }[L.phase]],
-    ];
-    if (PRECIP[L.precip]) rows.push(["Precipitation", PRECIP[L.precip]]);
-    const sp = L.species ? ` ${L.species}` : "";
-    this.card = h("div", { class: "sky-card glass-strong", role: "dialog", "aria-label": L.name },
-      h("div", { class: "pc-h" }, h("div", { class: "t" }, h("b", {}, `${L.name}${sp}`), h("small", {}, `${L.genus} · from ${hd.source}${hd.estimated ? " (estimated)" : ""}`)),
-        h("button", { class: "closex", "aria-label": "Close", html: icon("x", 16), onclick: () => { this.card.remove(); this.card = null; } })),
-      h("p", {}, MEANING[L.genus] || ""),
-      h("dl", {}, ...rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])));
-    this.ui.append(this.card);
-  }
-
-  // ---------------------------------------------------------------- menu
-  toggleMenu(sourceFirst = false) {
-    if (this.menu?.classList.contains("open")) { this.menu.classList.remove("open"); return; }
-    const app = this.app;
-    this.menu?.remove();
-    const seg = (opts, cur, fn) => h("div", { class: "seg" }, ...opts.map(([v, l]) => h("button", { class: v === cur ? "sel" : "", onclick: () => { fn(v); this.toggleMenu(); this.toggleMenu(sourceFirst); } }, l)));
-    const sw = (title, sub, on, fn) => {
-      const s = h("span", { class: `switch${on ? " on" : ""}` });
-      const b = h("button", { class: "lrow", role: "switch", "aria-checked": String(on) }, h("span", { class: "tt" }, h("b", {}, title), h("small", {}, sub)), s);
-      b.addEventListener("click", () => { const v = !s.classList.contains("on"); s.classList.toggle("on", v); b.setAttribute("aria-checked", String(v)); fn(v); });
-      return b;
-    };
-    const srcs = [["auto", "Auto"], ...(app.catalog.sky?.models || []).map((m) => [m, m.toUpperCase()]), ["ecmwf_ifs025", "ECMWF est."]];
-    const items = [
-      h("h6", {}, "View"),
-      seg([["side", "Side"], ["ground", "From the ground"]], this.view.mode, (m) => this.setMode(m)),
-      h("h6", {}, "Clouds from"),
-      seg(srcs, this.source, (v) => { this.source = v; app.savePref("skySource", v); this.blocked.clear(); this.onTime(); }),
-      h("small", { class: "note" }, "Auto uses HRRR, then RRFS, then GFS: the models' own cloud water. ECMWF comes from Open-Meteo and is estimated from humidity."),
-      h("h6", {}, "Show"),
-      sw("Observed cloud bases", "Nearest airport ceilometer, near the current time", this.prefs.skyObs !== false, (v) => { app.savePref("skyObs", v); if (v) this.loadObserved(); this._ovSig = null; this.dirty = true; this.kick(); }),
-      sw("Sound", "Wind, rain, snow, surf and thunder", !!this.prefs.skySound, (v) => { app.savePref("skySound", v); if (v) this.sound.start().then(() => this.updateSound(), (e) => toastError(e)); else this.sound.stop(); }),
-    ];
-    if (window.DeviceOrientationEvent && isTouch()) items.push(sw("Tilt to look around", "Move your phone for a little parallax", !!this.prefs.skyTilt, (v) => { app.savePref("skyTilt", v); if (v) this.enableTilt(true); else this.disableTilt(); }));
-    items.push(h("div", { class: "row-btns" },
-      h("button", { class: "btn sm", onclick: () => { this.toggleMenu(); this.ambient(true); } }, h("span", { html: icon("clock", 15) }), "Ambient mode"),
-      h("button", { class: "btn sm", onclick: () => { this.toggleMenu(); this.saveImage(); } }, h("span", { html: icon("camera", 15) }), "Save image")));
-    this.menu = h("div", { class: "popover sky-menu glass-strong", role: "dialog", "aria-label": "Sky options" }, ...items);
-    this.ui.append(this.menu);
-    requestAnimationFrame(() => this.menu.classList.add("open"));
+    this.compassEl.lastChild.textContent = compass8(hd);
   }
 
   // ---------------------------------------------------------------- extras
@@ -1479,19 +1508,21 @@ export class SkyView {
     this.amb = on;
     document.body.classList.toggle("sky-ambient", on);
     if (on) {
-      this.onTime();
-      this._ambTimer = setInterval(() => this.onTime(), 30000);
+      this.stopLapse();
+      if (this.alt) this.flyTo(0);
+      this.onTime({ sweep: true });
       this.ambientPoke();
       if ("wakeLock" in navigator) navigator.wakeLock.request("screen").then((l) => { this.wake = l; }, () => {});
       this._ambVis = () => { if (!document.hidden && this.amb && "wakeLock" in navigator) navigator.wakeLock.request("screen").then((l) => { this.wake = l; }, () => {}); };
       document.addEventListener("visibilitychange", this._ambVis);
-      toast("Ambient mode", { body: "Following the real time. Tap to show the controls, Esc to leave.", ms: 3500 });
+      toast("Live sky", { body: "It follows the real time. Tap to show the controls, press Esc to leave.", ms: 3500 });
     } else {
-      clearInterval(this._ambTimer);
       this.wake?.release?.().catch(() => {});
       this.wake = null;
       document.removeEventListener("visibilitychange", this._ambVis);
       document.body.classList.remove("sky-ambient-peek");
+      this.free = Date.now() / 1000;
+      this.moment = "now";
       if (this.isOpen && !this.leaving) this.onTime();
     }
   }
@@ -1509,7 +1540,7 @@ export class SkyView {
   }
 
   async _saveImage() {
-    const blob = await this.r.snapshot(this.lastState, 16);
+    const blob = await this.r.snapshot(this.lastState, 64);
     if (!blob) throw new Error("The picture couldn't be captured");
     const img = await createImageBitmap(blob);
     const c = document.createElement("canvas");
@@ -1575,20 +1606,30 @@ export class SkyView {
     const k = e.key;
     this.lastInteract = performance.now();
     if (k === "Escape") {
-      if (this.card) { this.card.remove(); this.card = null; }
-      else if (this.menu?.classList.contains("open")) this.menu.classList.remove("open");
+      if (document.body.classList.contains("sky-bare")) this.bare(false);
+      else if (this.card) this.closeCard();
+      else if (this.menu) this.closeMenu();
       else if (this.amb) this.ambient(false);
       else this.exit();
       return true;
     }
+    if (k === "ArrowRight" || k === "ArrowLeft") { this.nudge((k === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 5 : 60)); return true; }
+    if (k === "ArrowUp" || k === "ArrowDown") { if (this.view.mode === "ground") this.flyTo((this.alt || 0) + (k === "ArrowUp" ? 1 : -1) * Math.max(0.15, (this.alt || 0) * 0.25)); return true; }
+    if (k === " ") { this.toggleLapse(); return true; }
+    if (k === "n" || k === "N") { this.goMoment({ id: "now", t: Date.now() / 1000 }); return true; }
     if (k === "s" || k === "S") { this.exit(); return true; }
-    if (k === "g" || k === "G") { this.setMode(this.view.mode === "side" ? "ground" : "side"); return true; }
+    if (k === "g" || k === "G") { this.pickMode(this.view.mode === "side" ? "ground" : "side"); return true; }
+    if (k === "f" || k === "F") { this.pickMode(this.modeNow() === "fly" ? "ground" : "fly"); return true; }
+    if (k === "c" || k === "C") { this.toggleFigures(); return true; }
+    if (k === "h" || k === "H") { this.bare(!document.body.classList.contains("sky-bare")); return true; }
     if (k === "+" || k === "=") { this.zoomTo({ zoom: this.view.zoom, fov: this.view.fov }, 1.25); this.kick(); return true; }
     if (k === "-") { this.zoomTo({ zoom: this.view.zoom, fov: this.view.fov }, 0.8); this.kick(); return true; }
     if (this.amb) this.ambientPoke();
     return false;
   }
 }
+
+Object.assign(SkyView.prototype, Hud);
 
 // the mean wind (m/s east, north) over a height band of a frame
 function bandWind(f, [z0, z1]) {
@@ -1639,7 +1680,7 @@ function backdropRamp(sunEl, moonF, glow) {
       const f = pchip(RAMP_Z, y);
       for (let i = 0; i < 256; i++) {
         const v = Math.pow(Math.max(f((i / 255) * 18), 0), 2.2);
-        out[(side * 256 + i) * 4 + c] = v * shown;
+        out[(side * 256 + i) * 4 + c] = v * shown / WHITE[c];      // (display colours, as the renderer's white balance will meet them)
       }
     }
     for (let i = 0; i < 256; i++) out[(side * 256 + i) * 4 + 3] = 1;

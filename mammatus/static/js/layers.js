@@ -7,6 +7,38 @@ import { runDate } from "./time.js";
 import { get } from "./api.js";
 
 const DEG = Math.PI / 180;
+// The best forecast: the finest model that covers the place for as long as it reaches, then the global ones, on
+// one timeline. (Anything counted from the start of a run, like total rain, can't be carried from one model to
+// another: those come from the one that reaches furthest.)
+const FINE = ["hrrr", "rrfs"], WORLD = ["ecmwf", "gfs", "aifs"];
+const RUNNING = new Set(["qpf", "snow10", "snowku", "snownat", "frzr"]);
+const BEST_DAYS = 7.5;
+export function bestSteps(app, product, now = Date.now()) {
+  const p = app.catalog.products.find((x) => x.id === product);
+  if (!p) return [];
+  const cam = app.renderer.camera;
+  // (seen from far off, half the world is on screen: the sharp model's edges would show)
+  const near = cam.lat > 20 && cam.lat < 54 && cam.lon > -132 && cam.lon < -60 && cam.zoom > 3.3;
+  const have = (m) => p.models.includes(m) && app.runs[m]?.length;
+  let order = [...(near ? FINE : []), ...WORLD, ...(near ? [] : FINE)].filter(have);
+  if (RUNNING.has(product)) order = [...WORLD, ...FINE].filter(have).slice(0, 1);
+  const steps = [];
+  let end = -Infinity;
+  for (const m of order) {
+    // the newest run with enough of it in to be worth starting from
+    const run = app.runs[m].find((r) => r.steps.length >= (FINE.includes(m) ? 6 : 12)) || app.runs[m][0];
+    const init = runDate(run.run).getTime();
+    for (const fhr of run.steps) {
+      const t = init + fhr * 3600000;
+      if (t <= end + 1800000 || t < now - 2.6 * 3600000 || t > now + BEST_DAYS * 86400000) continue;
+      steps.push({ id: `${m}/${run.run}/${fhr}`, fhr, time: new Date(t), model: m, run: run.run });
+    }
+    if (steps.length) end = steps[steps.length - 1].time.getTime();
+    if (end > now + BEST_DAYS * 86400000 - 7 * 3600000) break;
+  }
+  return steps;
+}
+
 const MODEL_RES = { hrrr: 3000 / 6371229, rrfs: 3000 / 6371229, gfs: 0.25 * DEG, ecmwf: 0.25 * DEG, aifs: 0.25 * DEG, mrms: 0.02 * DEG };
 
 export class Layers extends EventTarget {
@@ -47,13 +79,16 @@ export class Layers extends EventTarget {
 
   // ------------------------------------------------------------------ source & steps
   async setSource(src, keepTime = true) {
-    const prevTime = keepTime && this.steps[this.index] ? this.steps[this.index].time : null;
+    // (someone at the present hour stays there: another model may have a step nearer to it)
+    const prevTime = keepTime && this.steps[this.index] && this.index !== nearest(this.steps, new Date()) ? this.steps[this.index].time : null;
     const gen = ++this.gen;
     this.abort.abort();
     this.abort = new AbortController();
     this.store.cancelPending(() => true);
     let steps = [];
-    if (src.type === "model") {
+    if (src.type === "model" && src.best) {
+      steps = bestSteps(this.app, src.product);
+    } else if (src.type === "model") {
       const run = (this.app.runs[src.model] || []).find((r) => r.run === src.run);
       const init = runDate(src.run);
       steps = (run?.steps || []).map((fhr) => ({ id: fhr, fhr, time: new Date(init.getTime() + fhr * 3600000) }));
@@ -65,6 +100,7 @@ export class Layers extends EventTarget {
       steps = times.map((s) => ({ id: s, stamp: s, time: satDate(s) }));
     }
     if (gen !== this.gen) return;
+    if (src.best && steps.length) src = { ...src, model: steps[0].model, run: steps[0].run };
     this.source = src;
     this.steps = steps;
     this.current = null;
@@ -86,11 +122,14 @@ export class Layers extends EventTarget {
   }
 
   step() { return this.steps[this.index]; }
+  // the model and run behind a step (they change along the best forecast's timeline)
+  modelOf(step = this.step()) { return step?.model || this.source?.model; }
+  runOf(step = this.step()) { return step?.run || this.source?.run; }
 
   pickLod(current = this.lod) {
     const s = this.source;
     if (!s) return 1;
-    const res = MODEL_RES[s.type === "radar" ? "mrms" : s.model] || 0.25 * DEG;
+    const res = MODEL_RES[s.type === "radar" ? "mrms" : this.modelOf()] || 0.25 * DEG;
     const cam = this.r.camera;
     const pxPerCell = res * cam.derived().kg;
     let lod = pxPerCell >= 0.8 ? 0 : pxPerCell >= 0.38 ? 1 : 2;
@@ -106,14 +145,14 @@ export class Layers extends EventTarget {
 
   url(step, lod, varId) {
     const s = this.source;
-    if (s.type === "model") return `/api/frame/${s.model}/${s.run}/${varId}/${step.fhr}?lod=${lod}`;
+    if (s.type === "model") return `/api/frame/${this.modelOf(step)}/${this.runOf(step)}/${varId}/${step.fhr}?lod=${lod}`;
     if (s.type === "radar") return `/api/radar/frame/${step.stamp}?lod=${lod}`;
     return null;
   }
 
   key(step, lod, varId, extra = "") {
     const s = this.source;
-    if (s.type === "model") return `${s.model}/${s.run}/${varId}/${step.fhr}/${lod}${extra}`;
+    if (s.type === "model") return `${this.modelOf(step)}/${this.runOf(step)}/${varId}/${step.fhr}/${lod}${extra}`;
     return `radar/${step.stamp}/${lod}`;
   }
 
@@ -136,6 +175,7 @@ export class Layers extends EventTarget {
     const s = this.source;
     if (s.type === "sat") return this.showSat(step, gen);
     const varId = this.fillVar();
+    if (s.best) this.lod = this.pickLod();          // (the next step may come from a coarser model)
     const lod = this.lod;
     this.loading++;
     this.emit("loading", this.loading);
@@ -189,11 +229,11 @@ export class Layers extends EventTarget {
     const s = this.source;
     if (s.type !== "model") return;
     const p = this.product();
-    const cam = this.app.model(s.model)?.kind === "cam";
+    const mid = this.modelOf(step), cam = this.app.model(mid)?.kind === "cam";
     // contours (a split contour becomes two passes with their own colors)
     const specs = [];
     (p.contours || []).forEach((c, i) => {
-      if (!c.models.includes(s.model)) return;
+      if (!c.models.includes(mid)) return;
       const labelKm = cam ? 260 : 650;
       if (c.split) {
         specs.push({ c: { ...c, color: c.split.below }, spec: { ...c, labelKm, max: c.split.value - 1e-6 }, id: `${i}a` });
@@ -209,7 +249,7 @@ export class Layers extends EventTarget {
     });
     // particles
     let windEntry = null;
-    if (p.particles && p.particleModels.includes(s.model) && this.app.prefs.particles !== false) {
+    if (p.particles && p.particleModels.includes(mid) && this.app.prefs.particles !== false) {
       if (p.particles === p.fill && this.current?.header.kind === "vector") windEntry = this.current;
       else {
         const lod = cam ? 1 : 1;

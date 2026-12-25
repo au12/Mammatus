@@ -530,8 +530,19 @@ def patch() -> None:
                  "elevation": 650.0, "population": 95000}]
 
     # ---- sky view: a made-up sky of each kind. The scene follows the place (one per 1.5-degree tile) and
-    # drifts with the forecast hour; MAMMATUS_DEMO_SKY (or the file <data dir>/sky_scene) picks one.
+    # drifts with the forecast hour; MAMMATUS_DEMO_SKY (or the file <data dir>/sky_scene) picks one, also of the
+    # ones made for the cloud atlas (tools/skies.py). MAMMATUS_DEMO_DRIFT holds it where that many hours take it,
+    # whatever the time of day: for pictures.
     from mammatus.data import sky as SK
+    import skies
+
+    def sky_box(scene, drift, lat, ground, elev):
+        return skies.box(SK, scene, lat, ground, elev) if scene in skies.NAMES else SK.synth_box(scene, drift, lat, ground, elev)
+
+    held = os.environ.get("MAMMATUS_DEMO_DRIFT")
+
+    def drift_at(t):
+        return float(held) if held else hours_at(t)
 
     def scene_for(lat, lon):
         override = os.environ.get("MAMMATUS_DEMO_SKY")
@@ -539,7 +550,7 @@ def patch() -> None:
             override = (Path(os.environ.get("MAMMATUS_DATA_DIR", "/tmp/mammatus-demo")) / "sky_scene").read_text().strip() or override
         except OSError:
             pass
-        if override in SK.SCENES:
+        if override in SK.SCENES or override in skies.NAMES:
             return override
         return SK.SCENES[int(abs(math.floor(lat / 1.5) * 7 + math.floor(lon / 1.5) * 3)) % len(SK.SCENES)]
 
@@ -567,7 +578,7 @@ def patch() -> None:
     async def sky_frame(self, model_id, run, fhr, lat, lon, detail=1):
         scene = scene_for(lat, lon)
         valid = F.parse_run(run) + timedelta(hours=fhr)
-        drift = hours_at(valid.timestamp())
+        drift = drift_at(valid.timestamp())
         model = REGISTRY[model_id]
         header = {"model": model_id, "source": model.short, "attribution": model.attribution, "run": run, "fhr": fhr,
                   "valid": valid.strftime("%Y-%m-%dT%H:%M:%SZ"), "estimated": False, "detail": detail,
@@ -575,7 +586,7 @@ def patch() -> None:
         loop = asyncio.get_running_loop()
         await asyncio.sleep(0.15 if detail == 0 else 0.5)
         ground, elev = ground_for(lat, lon)
-        return await loop.run_in_executor(None, lambda: SK.pack(SK.synth_box(scene, drift, lat, ground, elev), header))
+        return await loop.run_in_executor(None, lambda: SK.pack(sky_box(scene, drift, lat, ground, elev), header))
 
     async def sky_estimated(self, om_model, when, lat, lon):
         scene = scene_for(lat, lon)
@@ -583,7 +594,7 @@ def patch() -> None:
                   "run": None, "fhr": None, "valid": time.strftime("%Y-%m-%dT%H:00:00Z", time.gmtime(when)),
                   "estimated": True, "detail": 1, "lat": round(lat, 3), "lon": round(lon, 3), "demo": scene}
         ground, elev = ground_for(lat, lon)
-        return SK.pack(SK.synth_box(scene, hours_at(when), lat, ground, elev), header)
+        return SK.pack(sky_box(scene, drift_at(when), lat, ground, elev), header)
 
     async def sky_observed(self, lat, lon):
         scene = scene_for(lat, lon)
@@ -631,7 +642,7 @@ def main() -> None:
     os.environ.setdefault("MAMMATUS_LOG_LEVEL", "WARNING")
     if args.static:
         os.environ["MAMMATUS_STATIC_DIR"] = str(Path(args.static).resolve())
-    sys.path.insert(0, str(ROOT))
+    sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
     patch()
     import uvicorn
 

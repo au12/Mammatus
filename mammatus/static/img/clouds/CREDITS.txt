@@ -1,0 +1,4 @@
+The pictures of clouds in Learn are drawn by Mammatus's own Sky view, from made-up weather over real places
+(tools/pictures.py, tools/skies.py). The land in them is coloured from Sentinel-2 cloudless 2016 by EOX IT Services
+GmbH (https://s2maps.eu), which contains modified Copernicus Sentinel data 2016: CC BY 4.0,
+https://creativecommons.org/licenses/by/4.0/. The shape of the land is from Terrain Tiles on AWS.

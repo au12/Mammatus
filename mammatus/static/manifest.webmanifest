@@ -1,15 +1,15 @@
 {
   "name": "Mammatus",
   "short_name": "Mammatus",
-  "description": "Weather models on a living globe: HRRR, RRFS, GFS, ECMWF and AIFS, radar, satellite, meteograms and soundings.",
+  "description": "The weather from every side: a living map, a forecast in plain words, and a sky you can stand under.",
   "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "display_override": ["window-controls-overlay", "standalone"],
   "orientation": "any",
-  "background_color": "#04060c",
-  "theme_color": "#04060c",
+  "background_color": "#0a0e16",
+  "theme_color": "#0a0e16",
   "categories": ["weather", "utilities"],
   "icons": [
     { "src": "/icons/icon-192.png?v=3", "sizes": "192x192", "type": "image/png", "purpose": "any" },
@@ -18,7 +18,9 @@
     { "src": "/icons/favicon.svg?v=3", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
   ],
   "shortcuts": [
+    { "name": "Sky", "description": "Stand under the forecast's clouds", "url": "/#go=sky", "icons": [{ "src": "/icons/icon-192.png?v=3", "sizes": "192x192" }] },
+    { "name": "Forecast", "url": "/#go=forecast", "icons": [{ "src": "/icons/icon-192.png?v=3", "sizes": "192x192" }] },
     { "name": "Radar", "url": "/#layer=radar", "icons": [{ "src": "/icons/icon-192.png?v=3", "sizes": "192x192" }] },
-    { "name": "Snowfall", "url": "/#m=gfs&p=snowku", "icons": [{ "src": "/icons/icon-192.png?v=3", "sizes": "192x192" }] }
+    { "name": "Snowfall", "url": "/#m=best&p=snowku", "icons": [{ "src": "/icons/icon-192.png?v=3", "sizes": "192x192" }] }
   ]
 }

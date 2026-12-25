@@ -1,26 +1,35 @@
-// Timeline: play/pause, time-proportional track with days, night shading, buffered frames, "now".
-// With the Sky view open it slides freely to any minute instead of snapping to the steps.
+// Timeline: play/pause, time-proportional track with days, night shading, buffered frames, "now". (The Sky view
+// has a time strip of its own: sky/hud.js.)
 import { h, $, clamp } from "../util.js";
 import { icon } from "./icons.js";
-import { when, dayKey, dayLabel, weekday, solarElevation, rel } from "../time.js";
+import { when, dayKey, dayLabel, weekday, solarElevation } from "../time.js";
+
+// how far off, the way a person would say it
+export function relWords(d) {
+  const m = Math.round((d.getTime() - Date.now()) / 60000), a = Math.abs(m);
+  if (a < 31) return "Now";
+  const n = a < 60 * 36 ? Math.max(1, Math.round(a / 60)) : Math.round(a / 1440), u = a < 60 * 36 ? "hour" : "day";
+  return m > 0 ? `In ${n} ${u}${n > 1 ? "s" : ""}` : `${n} ${u}${n > 1 ? "s" : ""} ago`;
+}
 
 export class Timeline {
   constructor(app) {
     this.app = app;
-    this.el = h("div", { class: "timeline glass" });
+    this.el = h("div", { class: "timeline panel" });
     this.play = h("button", { class: "play", "aria-label": "Play", html: icon("play", 22) });
     this.whenEl = h("span", { class: "when num" });
     this.subEl = h("span", { class: "sub" });
-    this.speedBtn = h("button", { class: "chip", title: "Playback speed" });
+    this.speedBtn = h("button", { class: "chip speed", title: "Playback speed" });
     this.liveBtn = h("button", { class: "chip keep", title: "Jump to now" }, "Now");
+    this.proEl = h("span", { class: "pro num" });
     this.track = h("div", { class: "track", role: "slider", tabindex: "0", "aria-label": "Forecast time" });
-    this.rail = h("div", { class: "rail" }, h("div", { class: "loaded" }));
+    this.rail = h("div", { class: "groove" }, h("div", { class: "loaded" }));
     this.thumb = h("div", { class: "thumb" });
     this.nowEl = h("div", { class: "now" });
     this.deco = h("div");
     this.track.append(this.deco, this.rail, this.nowEl, this.thumb);
     this.el.append(this.play, h("div", { class: "tl-main" },
-      h("div", { class: "tl-head" }, this.whenEl, this.subEl, h("div", { class: "right" }, this.speedBtn, this.liveBtn)), this.track));
+      h("div", { class: "tl-head" }, this.whenEl, this.subEl, h("div", { class: "right" }, this.proEl, this.speedBtn, this.liveBtn)), this.track));
     document.getElementById("ui").append(this.el);
 
     this.speeds = [["0.5×", 900], ["1×", 520], ["2×", 280], ["4×", 150]];
@@ -32,19 +41,18 @@ export class Timeline {
     this.bindDrag();
     this.track.addEventListener("keydown", (e) => {
       // (handled here, not again by the app's own arrow keys)
-      const fine = e.shiftKey && this.free();
-      if (e.key === "ArrowRight") { fine ? app.nudgeTime(5) : app.stepBy(1); e.preventDefault(); e.stopPropagation(); }
-      else if (e.key === "ArrowLeft") { fine ? app.nudgeTime(-5) : app.stepBy(-1); e.preventDefault(); e.stopPropagation(); }
+      if (e.key === "ArrowRight") { app.stepBy(1); e.preventDefault(); e.stopPropagation(); }
+      else if (e.key === "ArrowLeft") { app.stepBy(-1); e.preventDefault(); e.stopPropagation(); }
       else if (e.key === "Home") app.showIndex(0);
       else if (e.key === "End") app.showIndex(this.steps.length - 1);
     });
     this.steps = [];
+    // (the labels are laid out for a width: again when the panel beside the map opens or closes)
+    if (typeof ResizeObserver === "function") { let w = 0, t; new ResizeObserver(() => { const n = this.track.clientWidth; if (!n || Math.abs(n - w) < 8) return; w = n; clearTimeout(t); t = setTimeout(() => { if (this.steps.length) { this.setSteps(this.steps); this.setIndex(app.layers.index, app.layers.step()); } }, 380); }).observe(this.track); }
     setInterval(() => { if (!document.hidden) this.placeNow(); }, 60000);
   }
 
   frameMs() { return this.speeds[this.speed][1]; }
-  // free to sit between steps: only for the Sky view, whose clouds and light are made for any minute
-  free() { return !!this.app.sky?.isOpen && !this.app.sky.leaving; }
   renderSpeed() { this.speedBtn.textContent = this.speeds[this.speed][0]; }
 
   setPlaying(on, buffering = false) {
@@ -85,22 +93,21 @@ export class Timeline {
       // day labels, kept from colliding on narrow tracks: the start label shortens or yields to a
       // nearby day boundary, and boundaries too close together drop out
       const long = dayW > 70;
-      const est = (txt) => txt.length * 6.2 + 10;
+      const est = (txt) => txt.length * 6.6 + 10;
       const px = (t) => this.pos(new Date(t)) * wide;
-      const marks = labels.filter((t) => (t - t0) / span >= 0.02).map((t) => ({ t, x: px(t), txt: long ? dayLabel(new Date(t)) : weekday(new Date(t)) }));
-      let startTxt = long ? dayLabel(steps[0].time) : weekday(steps[0].time);
-      if (marks.length && est(startTxt) > marks[0].x - est(marks[0].txt) / 2) startTxt = weekday(steps[0].time);
-      let lastRight = -Infinity;
-      if (!marks.length || est(startTxt) <= marks[0].x - est(marks[0].txt) / 2) {
-        this.deco.append(h("span", { class: "day", style: { left: "0%", transform: "none" } }, startTxt));
-        lastRight = est(startTxt);
-      }
+      const marks = labels.map((t) => ({ t, x: px(t), txt: long ? dayLabel(new Date(t)) : weekday(new Date(t)) }));
+      // (when the first day has only a few hours left on the track, the next one's name goes at the start instead)
+      const first = long ? dayLabel(steps[0].time) : weekday(steps[0].time), short = marks.length && marks[0].x < est(first) * 0.75 + est(marks[0].txt) / 2;
+      const head = short ? marks.shift() : null;
+      this.deco.append(h("span", { class: "day", style: { left: head ? pct(head.t) : "0%", transform: "none" } }, head ? head.txt : first));
+      let lastRight = (head ? head.x : 0) + est(first);
+      if (head) this.deco.append(h("i", { class: "tick", style: { left: pct(head.t), top: "9px", height: "12px", background: "var(--line-2)" } }));
       for (const m of marks) {
         const w = est(m.txt);
         if (m.x - w / 2 < lastRight + 6 || m.x + w / 2 > wide + 4) continue;
         lastRight = m.x + w / 2;
         this.deco.append(h("span", { class: "day", style: { left: pct(m.t) } }, m.txt));
-        this.deco.append(h("i", { class: "tick", style: { left: pct(m.t), top: "9px", height: "12px", background: "rgba(255,255,255,.28)" } }));
+        this.deco.append(h("i", { class: "tick", style: { left: pct(m.t), top: "9px", height: "12px", background: "var(--line-2)" } }));
       }
       // night shading at the map center
       const c = this.app.renderer.camera;
@@ -136,20 +143,13 @@ export class Timeline {
 
   setIndex(i, step) {
     if (!step) return;
-    const ft = this.app.freeTime;
-    const t = ft != null ? new Date(ft) : step.time;
+    const t = step.time, src = this.app.state.source;
     this.thumb.style.left = `${this.pos(t) * 100}%`;
     this.whenEl.textContent = when(t);
-    const src = this.app.state.source;
-    const parts = [];
-    if (src?.type === "model") {
-      // between hours: the forecast hour and minutes past it
-      const fh = step.fhr + (t - step.time) / 3600000;
-      const hr = Math.floor(fh + 1e-6), mn = Math.round((fh - hr) * 60);
-      parts.push(ft != null && mn > 0 && mn < 60 ? `Hour ${hr} +${mn}m` : `Hour ${Math.round(fh)}`);
-    }
-    parts.push(rel(t));
-    this.subEl.textContent = parts.join(" · ");
+    this.subEl.textContent = src?.type === "model" ? relWords(t) : src ? (i === this.steps.length - 1 ? "Latest picture" : relWords(t)) : "";
+    // for those who know their models: which one, which run, how many hours in
+    const L = this.app.layers, m = src?.type === "model" ? this.app.model(L.modelOf(step)) : null;
+    this.proEl.textContent = m ? `${m.short} ${L.runOf(step).slice(8, 10)}z +${step.fhr} h` : "";
     this.track.setAttribute("aria-valuenow", String(i));
     this.track.setAttribute("aria-valuetext", when(t));
   }
@@ -193,12 +193,6 @@ export class Timeline {
   bindDrag() {
     let dragging = false, last = -1;
     const move = (e) => {
-      if (this.free()) {
-        // any minute, for the light just so
-        const m = Math.round(this.timeAt(e.clientX) / 60000);
-        if (m !== last) { last = m; this.app.scrubTo(m * 60000); }
-        return;
-      }
       const i = this.indexAt(e.clientX);
       if (i !== last) { last = i; this.app.showIndex(i, { scrub: true }); }
     };

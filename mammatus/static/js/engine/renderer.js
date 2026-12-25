@@ -666,8 +666,10 @@ export class Renderer extends EventTarget {
     gl.enableVertexAttribArray(A.a_corner);
     gl.vertexAttribPointer(A.a_corner, 2, gl.FLOAT, false, 0, 0);
     gl.vertexAttribDivisor(A.a_corner, 0);
-    const dpr = this.camera.dpr;
+    const near = Math.min(1, Math.max(0, (this.camera.zoom - 3) / 3));
     for (const l of layers) {
+      // `far`: how much of its width a line keeps on a map of a whole country (small outlines would run together there)
+      const dpr = this.camera.dpr * (l.far ? l.far + (1 - l.far) * near : 1);
       gl.bindBuffer(gl.ARRAY_BUFFER, l.vbo);
       gl.enableVertexAttribArray(A.a_a);
       gl.vertexAttribPointer(A.a_a, 3, gl.FLOAT, false, 12, 0);

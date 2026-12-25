@@ -79,7 +79,7 @@ export class Sounding {
 
   skewT(A) {
     const W = this.w, H = Math.round(clamp(W * 1.08, 340, 560));
-    const L = 36, R = 36, T = 6, B = 18;
+    const L = 36, R = 36, T = 12, B = 18;
     const pw = W - L - R, ph = H - T - B;
     const lnB = Math.log(PB), lnT = Math.log(PT);
     const y = (p) => T + ((Math.log(p) - lnT) / (lnB - lnT)) * ph;

@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.7.0 — 2026-12-25
+
+Mammatus, rebuilt around three plain questions: what's coming, what am I looking at, and what will the sky look like? The whole interface is new and speaks in everyday words, there are lessons with moving pictures, and the Sky view is drawn afresh: it opens from the ground on the real land, and it no longer dissolves into mush when you stop to look at it.
+
+### Fixed
+- **Clouds stay sharp when the Sky view is left alone.** They used to smear into a featureless blur: the view kept averaging frames of clouds that were slowly changing shape. A still view now draws a series of finished pictures and dissolves from one to the next along the wind, so it gets sharper the longer you look. Measured in the same scene, detail used to fall by a third within seconds; now it rises by about half and stays there.
+- **The numbers beside a sounding can be read.** They were black on a dark chart, and the topmost was cut in half.
+
+### Added
+- **Real land to stand on.** Satellite photos are laid over the surveyed hills, with woods where the photos show woods, a meadow at your feet and the sun's road on the sea. The view from the ground used to sit in a menu, over a dark and bare plain; now the Sky view opens there, just above the treetops, and the side view with its heights is one tap away.
+- **Fly.** A slider at the side takes you up to 43,000 feet through the clouds and over them, with every cloud layer marked on it.
+- **The day in one strip.** The bottom of the Sky view shows the whole day in its own sky colours, for up to ten days ahead. Drag it, play it as a time-lapse, or jump to sunrise, golden hour, sunset or stars, with a word on what to expect of them.
+- **Tap anything to learn what it is:** a cloud, the sun, the moon, a planet, a star, a constellation. Planets, 88 constellations and the names of stars and towns are new.
+- **Rain and snow fall around you** when the forecast says so.
+- **A forecast in plain words.** What it is like now, when the rain starts, hour by hour, and the days ahead with one to three dots for how sure they are, from up to nine models at once. The charts of every model are a tab away.
+- **Best forecast.** One timeline that follows the sharpest model for as long as it reaches and then hands over to the global ones. A single model, down to a run, is still there to choose.
+- **Learn.** Fourteen short lessons with moving pictures, a cloud atlas (its pictures are made by the Sky view itself), every map explained, a glossary, and a game: which cloud is this?
+- **A short welcome and a one-minute tour,** which can be had again from Learn or Settings.
+- **One search for everything:** places, maps, clouds, lessons, weather words and settings.
+
+### Changed
+- **Four places instead of a row of small buttons:** Map, Forecast, Sky and Learn, along the side or along the bottom of a phone.
+- **Maps have names anyone can use.** "Storm fuel" instead of CAPE, "Rain or snow" instead of precipitation type, with the forecasters' name beside it and "How to read this" on every legend. Star the ones you use and drag them into order.
+- **Tapping the map answers in words:** "Light rain", not "28 dBZ".
+- **Warnings stay thin outlines on a map of the whole country,** where they used to run together into green blots.
+- **Solid, quiet panels** in place of the glassy ones, larger text and larger things to tap.
+- **Settings are one short list** that says how each thing stands, with a page behind each row. They save as you change them.
+- **The light in the sky is closer to life.** Haze makes the sky glow instead of going navy, clouds are white, distant ridges turn blue and distant thunderheads cream, and the exposure adapts to an overcast, a sunset or a starry night.
+
+### Faster
+- **A Sky view left alone does half the work,** the ground is drawn once per picture instead of every frame, and very large screens no longer ask for more pixels than a graphics card can fill. A device that still can't keep up steps down in detail, and remembers it. While the view is moving, the new ground and its trees cost more than the old plain did: about two thirds more work per frame, measured with software drawing.
+
+Tested here in Chrome with software drawing only, at desktop and phone sizes: how fast the new Sky view runs on a real graphics card or phone still has to be seen. More on it in `docs/sky-view.md`.
+
 ## 1.6.5 — 2026-12-21
 
 Auto view no longer draws stray lines and colours across the gap that opens where the globe splits

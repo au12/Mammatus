@@ -1,28 +1,32 @@
-// Side drawer (bottom sheet on phones): Forecast, Sounding, Alerts, Places, Inbox.
-import { h, $, fmtLatLon, esc } from "../util.js";
+// Side panel (a sheet on phones) for one place: its forecast in plain words, every model's charts, the sounding
+// and any alerts; and, on their own, your places and your inbox.
+import { h, $, fmtLatLon } from "../util.js";
 import { icon } from "./icons.js";
 import { logoSVG } from "./logo.js";
-import { get, post, del, patch } from "../api.js";
+import { get, post, del } from "../api.js";
 import { Meteogram } from "./meteogram.js";
 import { Sounding } from "./sounding.js";
-import { toast, toastError } from "./toast.js";
-import { promptDialog } from "./modal.js";
-import { full, ago, rel } from "../time.js";
+import { Overview } from "./overview.js";
+import { meteogramFor, digest } from "../forecast.js";
+import { toastError } from "./toast.js";
+import { full, ago } from "../time.js";
 import { fmt } from "../units.js";
 
-const TABS = [["forecast", "Forecast"], ["sounding", "Sounding"], ["alerts", "Alerts"], ["places", "Places"], ["inbox", "Inbox"]];
+const TABS = [["forecast", "Overview"], ["charts", "Every model"], ["sounding", "Sounding"], ["alerts", "Alerts"]];
+const PLACE = TABS.map(([id]) => id);
 
 export class Drawer {
   constructor(app) {
     this.app = app;
-    this.el = h("aside", { class: "drawer glass-strong", "aria-label": "Details" });
+    this.el = h("aside", { class: "drawer panel", "aria-label": "Details" });
     this.title = h("b");
-    this.sub = h("small");
+    this.sub = h("small", { class: "num" });
+    this.pick = h("button", { class: "t", title: "Another place", onclick: () => this.app.search.open({ forecast: true }) }, h("span", { class: "nm" }, this.title, h("span", { class: "chev", html: icon("chevron", 16) })), this.sub);
     this.star = h("button", { class: "closex", title: "Save this place", html: icon("star", 18) });
     this.tabsEl = h("div", { class: "tabs", role: "tablist" });
     this.body = h("div", { class: "body" });
     this.el.append(h("div", { class: "grab" }),
-      h("div", { class: "dh" }, h("div", { class: "t" }, this.title, this.sub), this.star,
+      h("div", { class: "dh" }, this.pick, this.star,
         h("button", { class: "closex", "aria-label": "Close", html: icon("x", 18), onclick: () => this.close() })),
       this.tabsEl, this.body);
     document.getElementById("ui").append(this.el);
@@ -38,6 +42,7 @@ export class Drawer {
   open(tab, point) {
     if (point) this.setPoint(point);
     this.el.classList.add("open");
+    this.tab = tab || this.tab;
     this.app.onDrawer(true);
     this.show(tab || this.tab);
   }
@@ -51,22 +56,27 @@ export class Drawer {
   }
 
   setPoint(p) {
+    if (this.point && p && this.point.lat === p.lat && this.point.lon === p.lon) { this.point = p; return; }
     this.point = p;
     this.cache = {};
+    this.alertsP = null;
   }
 
   header() {
     const p = this.point;
     const saved = p && this.app.savedPoint(p);
-    if (["forecast", "sounding", "alerts"].includes(this.tab) && p) {
+    const place = PLACE.includes(this.tab);
+    this.tabsEl.style.display = place ? "" : "none";
+    this.pick.disabled = !place;
+    if (place && p) {
       this.title.textContent = saved?.name || p.name || fmtLatLon(p.lat, p.lon);
       this.sub.textContent = `${fmtLatLon(p.lat, p.lon)}${p.elev != null ? ` · ${fmt("height", p.elev)}` : ""}`;
       this.star.style.display = "";
       this.star.innerHTML = icon(saved ? "starFill" : "star", 18);
       this.star.style.color = saved ? "var(--warn)" : "";
     } else {
-      this.title.textContent = { places: "Your places", inbox: "Inbox", forecast: "Forecast", sounding: "Sounding", alerts: "Alerts" }[this.tab];
-      this.sub.textContent = { places: "Saved locations and their alerts", inbox: "Notifications sent to you" }[this.tab] || "Tap the map or pick a place";
+      this.title.textContent = { places: "Your places", inbox: "Inbox" }[this.tab] || "Forecast";
+      this.sub.textContent = { places: "Saved locations and their alerts", inbox: "Notifications sent to you" }[this.tab] || "Pick a place to start";
       this.star.style.display = "none";
     }
   }
@@ -86,7 +96,8 @@ export class Drawer {
       if (tab === "places") return await this.renderPlaces();
       if (tab === "inbox") return await this.renderInbox();
       if (!this.point) return this.body.append(this.emptyPoint());
-      if (tab === "forecast") await this.renderForecast(signal);
+      if (tab === "forecast") await this.renderOverview(signal);
+      else if (tab === "charts") await this.renderForecast(signal);
       else if (tab === "sounding") await this.renderSounding(signal);
       else if (tab === "alerts") await this.renderAlerts(signal);
     } catch (err) {
@@ -101,7 +112,8 @@ export class Drawer {
 
   emptyPoint() {
     const saved = this.app.points;
-    const el = h("div", { class: "empty" }, h("div", { html: logoSVG({ size: 48 }) }), "Tap anywhere on the map, or pick one of your places.");
+    const el = h("div", { class: "empty" }, h("div", { html: logoSVG({ size: 48 }) }), "Tap anywhere on the map, or pick a place.",
+      h("div", { class: "row", style: { justifyContent: "center", marginTop: "14px" } }, h("button", { class: "btn primary", onclick: () => this.app.search.open({ forecast: true }) }, h("span", { html: icon("search", 16) }), "Find a place"), h("button", { class: "btn", onclick: () => this.app.locate({ tab: "forecast" }) }, h("span", { html: icon("locate", 16) }), "Where I am")));
     if (saved.length) {
       const list = h("div", { class: "list", style: { marginTop: "16px", textAlign: "left" } });
       for (const p of saved) list.append(h("button", { class: "item", onclick: () => this.app.selectPoint({ ...p }, { fly: true, tab: this.tab }) }, h("div", {}, h("b", {}, p.name), h("small", {}, fmtLatLon(p.lat, p.lon))), h("span", { html: icon("right", 16) })));
@@ -110,25 +122,43 @@ export class Drawer {
     return el;
   }
 
+  alertsFor(p) {
+    if (!(p.lat > 17 && p.lat < 72 && p.lon > -180 && p.lon < -60)) return Promise.resolve([]);
+    return (this.alertsP ||= get(`/alerts/point?lat=${p.lat.toFixed(4)}&lon=${p.lon.toFixed(4)}`, { quiet: true }).then((r) => r.alerts));
+  }
+
+  async renderOverview(signal) {
+    const p = this.point;
+    this.body.append(this.loading("Asking every model…"));
+    const raw = await meteogramFor(p);
+    if (signal.aborted) return;
+    const f = digest(raw);
+    if (!f.days.length) throw new Error("There is no forecast for this spot.");
+    const box = h("div", { class: "ov" });
+    this.body.replaceChildren(box);
+    const o = new Overview(this.app, box);
+    this.views.push(o);
+    o.set(f, p, this.alertsFor(p));
+  }
+
   async renderForecast(signal) {
     const p = this.point;
-    this.body.append(this.loading("Gathering every model…"));
-    const key = `mg`;
-    const data = this.cache[key] || (this.cache[key] = await get(`/point/meteogram?lat=${p.lat.toFixed(4)}&lon=${p.lon.toFixed(4)}${p.elev != null ? `&elev=${Math.round(p.elev)}` : ""}`, { signal }));
+    this.body.append(this.loading("Asking every model…"));
+    const data = await meteogramFor(p);
     if (signal.aborted) return;
-    this.body.replaceChildren();
     const box = h("div");
-    this.body.append(box);
+    this.body.replaceChildren(h("p", { class: "lead" }, "Each line is one forecast model. Where they run together, you can count on it. Where they fan out, nobody knows yet."), box);
     const mg = new Meteogram(this.app, box);
     this.views.push(mg);
     mg.set(data, p);
-    this.body.append(h("p", { class: "note" }, "Point forecasts from Open-Meteo. The band shows the spread between models; the dashed blue line is freezing."));
+    this.body.append(h("p", { class: "note" }, "Point forecasts from Open-Meteo. The gray band is the spread between models; the dashed blue line is freezing."));
   }
 
   async renderSounding(signal) {
     const p = this.point, app = this.app;
     const models = app.catalog.soundingModels.filter((m) => !m.region || (p.lat > 20 && p.lat < 54 && p.lon > -135 && p.lon < -60));
     let model = app.prefs.sndModel && models.find((m) => m.id === app.prefs.sndModel) ? app.prefs.sndModel : models[0].id;
+    this.body.append(h("p", { class: "lead" }, "A slice of the air straight up from here: the red line is temperature, the green one moisture. Where they touch, there is cloud. ", h("button", { class: "link", onclick: () => app.learn.open("sounding") }, "How to read it")));
     const segEl = h("div", { class: "seg", style: { marginBottom: "10px", flexWrap: "wrap" } });
     const box = h("div");
     const load = async () => {
@@ -156,14 +186,15 @@ export class Drawer {
     const p = this.point;
     this.body.append(this.loading("Checking the National Weather Service…"));
     let alerts = [];
-    try { alerts = (await get(`/alerts/point?lat=${p.lat.toFixed(4)}&lon=${p.lon.toFixed(4)}`, { signal })).alerts; } catch (err) {
+    try { alerts = await this.alertsFor(p); } catch (err) {
+      this.alertsP = null;
       if (err.name === "AbortError") return;
       this.body.replaceChildren(h("div", { class: "warnbox" }, err.status === 404 ? "NWS alerts cover the United States only." : err.message));
       return;
     }
     this.body.replaceChildren();
     if (!alerts.length) {
-      this.body.append(h("div", { class: "empty" }, h("div", { html: icon("check", 34), style: { color: "var(--ok)", display: "grid", placeItems: "center", marginBottom: "8px" } }), "No active watches, warnings or advisories here."));
+      this.body.append(h("div", { class: "empty" }, h("div", { html: icon("check", 34), style: { color: "var(--ok)", display: "grid", placeItems: "center", marginBottom: "8px" } }), "No watches, warnings or advisories here."), h("p", { class: "note", style: { textAlign: "center" } }, "Alerts come from the US National Weather Service and cover the United States."));
       return;
     }
     const list = h("div", { class: "list" });
@@ -213,8 +244,8 @@ export class Drawer {
           this.show("places");
         } })));
     }
-    this.body.append(list, h("p", { class: "note", style: { marginTop: "12px" } }, "Set up alerts for these places in Settings → Notifications."),
-      h("button", { class: "btn sm", onclick: () => app.openSettings("notifications") }, h("span", { html: icon("bell", 14) }), "Notification rules"));
+    this.body.append(list, h("p", { class: "note", style: { marginTop: "12px" } }, "Mammatus can tell your phone when something is coming for these places."),
+      h("button", { class: "btn sm", onclick: () => app.openSettings("notifications") }, h("span", { html: icon("bell", 14) }), "Set up alerts"));
   }
 
   async renderInbox() {
@@ -235,19 +266,8 @@ export class Drawer {
   }
 
   async toggleSave() {
-    const app = this.app, p = this.point;
-    const saved = app.savedPoint(p);
-    try {
-      if (saved) { await del(`/points/${saved.id}`); toast("Removed from your places"); }
-      else {
-        const name = await promptDialog("Save this place", { value: p.name || "", placeholder: "Home, Cabin, Work…" });
-        if (!name) return;
-        await post("/points", { name, lat: p.lat, lon: p.lon, elev: p.elev ?? null });
-        toast("Saved", { body: `${name} is in your places.`, type: "ok" });
-      }
-      await app.loadPoints();
-      this.header();
-    } catch (err) { toastError(err); }
+    await this.app.toggleSave(this.point);
+    this.header();
   }
 
   swipe() {

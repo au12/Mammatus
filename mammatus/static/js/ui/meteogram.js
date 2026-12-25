@@ -209,7 +209,7 @@ export class Meteogram {
       if (hr === 0) ax += `<text class="axis" x="${x(t) + 3}" y="11" fill="var(--text-2)" style="font-weight:600">${weekday(dt)}</text>`;
       else if (stepH < 24 && hr % stepH === 0) ax += `<text class="axis" x="${x(t)}" y="11" text-anchor="middle">${hourLabel(dt)}</text>`;
     }
-    ax += `<line x1="${x(now)}" x2="${x(now)}" y1="0" y2="14" stroke="var(--warm)" stroke-width="2"/>`;
+    ax += `<line x1="${x(now)}" x2="${x(now)}" y1="0" y2="14" stroke="var(--accent)" stroke-width="2"/>`;
     const axis = h("div", { class: "chart", style: { margin: "0 0 4px" } });
     axis.insertAdjacentHTML("beforeend", `<svg viewBox="0 0 ${W} 14" height="14">${ax}</svg>`);
 
@@ -225,7 +225,7 @@ export class Meteogram {
       const codes = [];
       for (const m of visible) { const s = this.series(m, "weather_code"); if (s) for (const i of ii) if (localHour(new Date(times[i])) >= 9 && localHour(new Date(times[i])) <= 18 && s[i] != null) codes.push(s[i]); }
       const code = dominantCode(codes);
-      days.append(h("div", { style: { padding: "8px 6px", borderRadius: "12px", background: "rgba(255,255,255,.035)", textAlign: "center", display: "grid", justifyItems: "center", gap: "2px" } },
+      days.append(h("div", { style: { padding: "8px 6px", borderRadius: "12px", background: "var(--panel-2)", textAlign: "center", display: "grid", justifyItems: "center", gap: "2px" } },
         h("small", { style: { color: "var(--text-2)", fontWeight: 600, fontSize: "11px" } }, weekday(new Date(times[ii[0]]))),
         h("span", { html: weatherGlyph(code, false, 28) }),
         h("b", { class: "num", style: { fontSize: "13px" } }, hi != null ? `${Math.round(tempConv(hi))}°` : "—", h("span", { style: { color: "var(--text-3)", fontWeight: 500 } }, lo != null ? ` ${Math.round(tempConv(lo))}°` : "")),
@@ -247,7 +247,7 @@ export class Meteogram {
     ctrl.append(rangeSeg, dew);
 
     const wrap = h("div", { class: "mg", style: { position: "relative" } });
-    const tip = h("div", { class: "tip glass-strong", style: { display: "none" } });
+    const tip = h("div", { class: "tip panel", style: { display: "none" } });
     wrap.append(axis, ...charts.filter(Boolean), cloud, tip);
     this.el.replaceChildren(days, ctrl, chips, wrap);
     if (!models.length) this.el.replaceChildren(h("div", { class: "empty" }, "No model data for this location."));

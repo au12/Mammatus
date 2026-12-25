@@ -1,5 +1,5 @@
 // Mammatus app bootstrap and glue.
-import { h, $, clamp, isMobile, isTouch, debounce, throttle, hashParams, setHash, haversineKm, fmtLatLon, onOutside } from "./util.js";
+import { h, $, clamp, isMobile, isTouch, debounce, throttle, hashParams, setHash, haversineKm, onOutside } from "./util.js";
 import * as API from "./api.js";
 import { Renderer } from "./engine/renderer.js";
 import { BASEMAPS } from "./engine/tiles.js";
@@ -7,19 +7,23 @@ import { Controls } from "./engine/controls.js";
 import { decodeBoundaries, decodeStars } from "./data/basemap.js";
 import { loadMilkyWay, withFaintStars } from "./milkyway.js";
 import { loadImage } from "./engine/gl.js";
-import { Layers } from "./layers.js";
+import { Layers, bestSteps } from "./layers.js";
 import { setUnits, fmt, compass, toDisplay, label } from "./units.js";
 import { setTimeZone, runLabel } from "./time.js";
 import { icon } from "./ui/icons.js";
 import { logoSVG } from "./ui/logo.js";
 import { authFlow } from "./ui/auth.js";
-import { Picker } from "./ui/picker.js";
+import { Picker, quickMaps, keyOf, nameOf, hasMap, swatchOf, MODEL_WORDS } from "./ui/picker.js";
 import { Timeline } from "./ui/timeline.js";
 import { Legend } from "./ui/legend.js";
 import { Drawer } from "./ui/drawer.js";
 import { PointCard } from "./ui/pointcard.js";
 import { Search } from "./ui/search.js";
+import { Learn } from "./ui/learn.js";
+import { welcome, tour, NEWS } from "./ui/welcome.js";
+import { promptDialog } from "./ui/modal.js";
 import { toast, toastError } from "./ui/toast.js";
+import { inWords, mapInfo } from "./know.js";
 import { AlertsLayer } from "./alerts-layer.js";
 import { Lightning } from "./lightning.js";
 import { Fronts } from "./fronts.js";
@@ -31,8 +35,12 @@ const BASEMAP_CHOICES = [
   ["esri", "Satellite", BASEMAPS.esri.note],
   ["s2", "Sentinel-2", BASEMAPS.s2.note],
   ["classic", "Classic", "NASA Blue Marble globe; a plain map when zoomed in"],
-  ["dark", "Dark", "Plain dark map everywhere: data stands out most"],
+  ["dark", "Dark", "Plain dark map everywhere: the weather stands out most"],
 ];
+// The four places to be, always in reach: a rail on the left of a wide screen, a bar along the bottom of a phone
+// what is measured in units that say nothing to most people: the words come first, the number after them
+const SAID = new Set(["refl", "cape", "srh", "pwat"]);
+const PLACES = [["map", "Map", "map"], ["forecast", "Forecast", "week"], ["sky", "Sky", "sky"], ["learn", "Learn", "book"]];
 
 const splashMsg = (t) => { const m = $("#splash .msg"); if (m) m.textContent = t; };
 const VIEW_KEY = "mm.view";
@@ -48,7 +56,7 @@ class App {
     this.runs = {};
     this.cities = [];
     this.playing = false;
-    this.freeTime = null;     // ms: the Sky view's timeline between steps (see scrubTo)
+    this.at = "map";          // which of the four places is open
     this.unread = 0;
   }
 
@@ -100,12 +108,13 @@ class App {
     const deepLink = hashParams();  // read before the app starts rewriting the hash with its own state
     const initial = this.initialSource();
     await this.setSource(initial.source, { fhrTarget: initial.fhr });
+    if (initial.time) this.nearTime(initial.time);
     if (this.prefs.alerts !== false) this.alerts.setEnabled(true);
     this.bindOverlays();
     if (this.prefs.lightning) this.setLightning(true);
     if (this.prefs.fronts) this.setFronts(true);
     if (this.prefs.liveClouds !== false) this.loadLiveClouds();
-    if (["point", "alert", "layer", "model", "ll", "sky"].some((k) => deepLink.has(k))) this.handleDeepLink(deepLink);
+    if (["point", "alert", "layer", "model", "ll", "sky", "go"].some((k) => deepLink.has(k))) this.handleDeepLink(deepLink);
     window.addEventListener("hashchange", () => this.handleDeepLink());
     r.requestRender();
     // hide the splash once the globe has drawn
@@ -115,6 +124,7 @@ class App {
     pwa.register(() => toast("Mammatus was updated", { body: "Reload to use the new version.", ms: 0, action: { label: "Reload", fn: () => location.reload() } }));
     pwa.onMessage((m) => { if (m?.type === "open") this.openUrl(m.url); });
     pwa.resync();
+    if (this.prefs.seen !== NEWS && !["sky", "point", "go"].some((k) => deepLink.has(k))) setTimeout(() => { if (this.at === "map") welcome(this); }, 1500);
     API.get("/notifications?limit=50").then((n) => this.setUnread(n.filter((x) => !x.read).length)).catch(() => {});
   }
 
@@ -154,7 +164,12 @@ class App {
     const models = this.catalog.models.map((m) => m.id);
     const pickRun = (m) => this.runs[m]?.[0]?.run;
     // a product id from a link or an older version may not exist (or not for this model)
-    const productFor = (m, p) => (this.catalog.products.some((x) => x.id === p && x.models.includes(m)) ? p : "t2m");
+    const productFor = (m, p) => (this.catalog.products.some((x) => x.id === p && (m === "best" || x.models.includes(m))) ? p : "t2m");
+    const best = (p) => { const product = productFor("best", p), st = bestSteps(this, product)[0]; return st ? { type: "model", best: true, model: st.model, run: st.run, product } : null; };
+    if (hp.get("m") === "best") {
+      const src = best(hp.get("p")), f = hp.get("t") != null ? Number(hp.get("t")) : null;
+      if (src) return { source: src, time: Number.isFinite(f) && f > 0 ? f * 1000 : null };
+    }
     if (hp.get("m") && models.includes(hp.get("m"))) {
       const m = hp.get("m");
       const run = (this.runs[m] || []).find((x) => x.run === hp.get("r")) ? hp.get("r") : pickRun(m);
@@ -163,6 +178,8 @@ class App {
     }
     if (last?.type === "radar") return { source: { type: "radar" } };
     if (last?.type === "sat" && this.catalog.satellite.some((x) => x.id === last.product)) return { source: last };
+    // (a view saved before there was a best forecast starts using it; a model picked since then stays picked)
+    if (!last || last.best !== false) { const src = best(last?.product || "t2m"); if (src) return { source: src }; }
     const m = last?.model && models.includes(last.model) && pickRun(last.model) ? last.model : models.find((x) => pickRun(x)) || models[0];
     return { source: { type: "model", model: m, run: pickRun(m), product: productFor(m, last?.product) } };
   }
@@ -172,41 +189,140 @@ class App {
   frameMs() { return this.timeline.frameMs(); }
   currentTime() { return this.layers.step()?.time || new Date(); }
 
-  // ------------------------------------------------------------------ UI
+  // ------------------------------------------------------------------ the shell
   buildUI() {
     const ui = $("#ui");
-    this.pill = h("button", { class: "layerpill glass", "aria-haspopup": "dialog", "aria-expanded": "false" },
-      h("span", { class: "swatch" }), h("span", { class: "t" }, h("b", {}, "…"), h("span", {}, "")), h("span", { class: "chev", html: icon("chevron", 16) }));
-    this.bell = h("button", { class: "iconbtn glass", "aria-label": "Inbox", title: "Inbox", html: icon("bell", 20), onclick: () => this.drawer.open("inbox") });
-    this.avatar = h("button", { class: "iconbtn glass", "aria-label": "Settings", title: "Settings", onclick: () => this.openSettings() });
-    this.renderAvatar();
-    const layersBtn = h("button", { class: "iconbtn glass", "aria-label": "Map layers", title: "Map layers (globe, alerts, labels)", html: icon("layers", 20) });
-    const brand = h("button", { class: "brand glass", title: "Mammatus", onclick: () => this.flyHome() }, h("span", { html: logoSVG({ size: 28 }) }), h("span", { class: "word" }, h("b", {}, "Mammatus")));
-    const searchBtn = h("button", { class: "iconbtn glass", "aria-label": "Search", title: "Search ( / )", html: icon("search", 20), onclick: () => this.search.open() });
-    const placesBtn = h("button", { class: "iconbtn glass hide-m", "aria-label": "Places", title: "Your places", html: icon("star", 20), onclick: () => this.drawer.open("places") });
-    ui.append(h("header", { class: "topbar" }, brand, this.pill, h("div", { class: "spacer" }), searchBtn, placesBtn, layersBtn, this.bell, this.avatar));
-    this.picker = new Picker(this, this.pill);
+    // the rail: the four places, then settings
+    const item = (id, label, ic, fn) => h("button", { class: "rl", "data-id": id, onclick: fn }, h("span", { class: "ic", html: icon(ic, 23) }), h("span", { class: "lb" }, label));
+    this.rail = h("nav", { class: "rail", "aria-label": "Mammatus" },
+      h("button", { class: "rl-logo", title: "Back to my place", "aria-label": "Mammatus: back to my place", html: logoSVG({ size: 40 }), onclick: () => { this.go("map"); this.flyHome(); } }),
+      ...PLACES.map(([id, label, ic]) => item(id, label, ic, () => this.go(id))), h("span", { class: "gap" }), item("settings", "Settings", "settings", () => this.openSettings()));
+    const skyBtn = this.rail.querySelector('[data-id="sky"]');
+    for (const ev of ["pointerenter", "pointerdown"]) skyBtn.addEventListener(ev, () => this.sky?.prewarm?.(this.homePlace()));
+    // the top: search, the quick maps, what is drawn on the map, the inbox
+    this.bell = h("button", { class: "iconbtn panel bell", "aria-label": "Inbox", title: "Inbox", html: icon("bell", 20), onclick: () => (this.drawer.isOpen() && this.drawer.tab === "inbox" ? this.drawer.close() : this.drawer.open("inbox")) });
+    const optBtn = h("button", { class: "iconbtn panel opts", "aria-label": "What to draw on the map", title: "What to draw on the map", "aria-haspopup": "dialog", html: icon("sliders", 20) });
+    this.chips = h("div", { class: "chips", role: "group", "aria-label": "Maps" });
+    ui.append(h("header", { class: "topbar" },
+      h("button", { class: "searchbox panel", title: "Search ( / )", onclick: () => this.search.open() }, h("span", { html: icon("search", 18) }), h("span", { class: "ph" }, "Search places and more"), h("span", { class: "kbd" }, "/")),
+      this.chips, h("div", { class: "tb-end" }, optBtn, this.bell)), this.rail);
+    this.picker = new Picker(this);
     this.search = new Search(this);
-    this.layersMenu(layersBtn);
-
-    const cam = this.renderer.camera;
-    this.modeBtn = h("button", { "aria-label": "Globe or map", title: "Globe / map (G)", onclick: () => this.cycleMode() });
-    ui.append(h("div", { class: "fab glass" },
+    this.learn = new Learn(this);
+    this.layersMenu(optBtn);
+    this.modeBtn = h("button", { "aria-label": "Globe or flat map", title: "Globe or flat map (G)", onclick: () => this.cycleMode() });
+    ui.append(h("div", { class: "fab panel" },
       h("button", { "aria-label": "Zoom in", title: "Zoom in", html: icon("plus", 18), onclick: () => this.zoomBy(0.8) }),
       h("button", { "aria-label": "Zoom out", title: "Zoom out", html: icon("minus", 18), onclick: () => this.zoomBy(-0.8) }),
       h("hr"), this.modeBtn,
-      h("button", { "aria-label": "My location", title: "My location", html: icon("locate", 18), onclick: () => this.locate() })));
+      h("button", { "aria-label": "Where I am", title: "Where I am", html: icon("locate", 18), onclick: () => this.locate() })));
     this.renderModeBtn();
     this.timeline = new Timeline(this);
     this.legend = new Legend(this);
     this.drawer = new Drawer(this);
     this.card = new PointCard(this);
-    this.readout = h("div", { class: "readout glass-strong" });
+    this.readout = h("div", { class: "readout panel" });
     this.attrib = h("div", { class: "attrib" });
     this.loadbar = h("div", { class: "loadingbar" });
     ui.append(this.readout, this.attrib);
     document.body.append(this.loadbar);
+    this.renderPlace();
     this.bindDock();
+  }
+
+  railWidth() { return this.mobile() ? 0 : this.rail?.offsetWidth || 0; }
+
+  // which of the four places is lit
+  renderPlace() {
+    const at = this.learn?.isOpen() ? "learn" : this.sky?.isOpen && !this.sky.leaving ? "sky" : this.drawer?.isOpen() && ["forecast", "charts", "sounding", "alerts"].includes(this.drawer.tab) ? "forecast" : "map";
+    this.at = at;
+    document.body.dataset.at = at;
+    for (const b of this.rail.querySelectorAll(".rl")) { const on = b.dataset.id === at; b.classList.toggle("sel", on); if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); }
+  }
+
+  // go to one of them
+  go(id) {
+    this.search.close();
+    this.picker.toggle(false);
+    if (id !== "learn") this.learn.close();
+    if (id !== "forecast" && id !== "map" ? false : id === "map" && this.drawer.isOpen()) this.drawer.close();
+    if (id === "map") this.leaveSky();
+    else if (id === "forecast") { if (this.at !== "forecast" || !this.drawer.isOpen()) this.openForecast(); }
+    else if (id === "sky") { if (this.drawer.isOpen()) this.drawer.close(); if (!this.sky?.isOpen) this.openSky(this.homePlace()); }
+    else if (id === "learn") { if (this.learn.isOpen()) this.learn.open("home"); else this.learn.open(); }
+    this.renderPlace();
+  }
+  leaveSky() { if (this.sky?.isOpen && !this.sky.leaving) { this.stayQuiet = true; this.sky.exit(); setTimeout(() => { this.stayQuiet = false; }, 1300); } }
+  onSky() { this.renderPlace(); this.dock?.(); }
+  onLearn() { document.body.classList.toggle("learn-open", this.learn.isOpen()); this.renderPlace(); }
+
+  // the place everything is about when nobody has said: the one picked last, else your first, else what the map shows
+  homePlace() {
+    const cam = this.renderer.camera;
+    if (this.selected) return this.selected;
+    if (this.points[0]) return { ...this.points[0] };
+    const c = this.nearestCity(cam.lat, cam.lon, 120);
+    return c ? { lat: c.lat, lon: c.lon, name: c.name } : { lat: cam.lat, lon: cam.lon, name: null };
+  }
+  openForecast(tab = "forecast") {
+    if (this.sky?.isOpen && !this.sky.leaving) { const p = this.sky.p; this.leaveSky(); if (p) this.selected = p; }
+    this.learn.close();
+    const p = this.selected || (this.points[0] ? { ...this.points[0] } : null);
+    if (p) { this.selected = p; this.card.close(false); }
+    this.drawer.open(tab, p || undefined);
+    this.renderPlace();
+  }
+  startTour() { setTimeout(() => tour(this), this.sky?.isOpen ? 1200 : 150); }
+
+  // the quick maps along the top; a map that isn't one of them joins the row while it is on show
+  renderChips() {
+    const cur = keyOf(this.state.source), keys = quickMaps(this);
+    if (cur && !keys.includes(cur) && hasMap(this, cur)) keys.unshift(cur);
+    const chip = (k) => h("button", { class: `mapchip${k === cur ? " sel" : ""}`, "data-key": k, title: mapInfo(k === "radar" ? { type: "radar" } : k.startsWith("sat:") ? { type: "sat", product: k.slice(4) } : { type: "model", product: k }, this.catalog)?.short, "aria-pressed": String(k === cur), onclick: () => this.showMap(k) },
+      h("i", { class: "sw", style: { background: swatchOf(this, k) } }), h("span", {}, nameOf(this, k)));
+    const left = this.chips.scrollLeft;
+    this.chips.replaceChildren(h("button", { class: "mapchip all", "aria-haspopup": "dialog", "aria-expanded": String(this.picker.isOpen()), title: "All maps (L)", onclick: () => this.picker.toggle() }, h("span", { class: "ic", html: icon("layers", 17) }), h("span", {}, "All maps")), ...keys.map(chip));
+    this.chips.scrollLeft = left;
+    const on = this.chips.querySelector(".mapchip.sel");
+    if (on) { const a = on.offsetLeft - this.chips.offsetLeft; if (a < left + 60 || a + on.offsetWidth > left + this.chips.clientWidth - 20) this.chips.scrollTo({ left: Math.max(0, a - 110), behavior: "smooth" }); }
+  }
+
+  // Show a map by its key: "radar", "sat:<id>" or a map's id. The forecast source stays what it was, while that has it.
+  showMap(key) {
+    if (key === "radar") return this.setSource({ type: "radar" });
+    if (key.startsWith("sat:")) return this.setSource({ type: "sat", product: key.slice(4) });
+    const p = this.catalog.products.find((x) => x.id === key);
+    if (!p) return Promise.resolve();
+    const m = this.forecastModel(), s = this.state.source;
+    if (m !== "best" && p.models.includes(m) && this.runs[m]?.length) {
+      const run = s?.type === "model" && s.model === m && s.pinned ? s.run : this.runs[m][0].run;
+      return this.setSource({ type: "model", model: m, run, product: key, pinned: !!(s?.pinned && s.model === m) });
+    }
+    return this.showBest(key);
+  }
+  showBest(product) {
+    const st = bestSteps(this, product)[0];
+    if (!st) { toast(`${nameOf(this, product)} isn't in yet`, { body: "The next forecast run will bring it.", type: "error" }); return Promise.resolve(); }
+    return this.setSource({ type: "model", best: true, model: st.model, run: st.run, product });
+  }
+  // "best", or the model someone picked
+  forecastModel() { const s = this.state.source; return s?.type === "model" ? (s.best ? "best" : s.model) : this._model || (this.prefs.lastSource?.best === false ? this.prefs.lastSource.model : "best"); }
+  setForecastModel(id) {
+    const s = this.state.source, product = s?.type === "model" ? s.product : this.prefs.lastProduct || "t2m";
+    if (id === "best") return this.showBest(product);
+    const p = this.catalog.products.find((x) => x.id === product), run = this.runs[id]?.[0]?.run;
+    if (!run) return Promise.resolve();
+    return this.setSource({ type: "model", model: id, run, product: p?.models.includes(id) ? product : "t2m" });
+  }
+  sourceWords() { const m = this.forecastModel(); return m === "best" ? "Best: the sharpest model, then the global ones" : `${this.model(m)?.short || m}: ${MODEL_WORDS[m]?.[1].split(". ")[0] || ""}`; }
+
+  // the hour nearest a moment (coming back from the Sky view, or from a link)
+  nearTime(ms) {
+    const s = this.layers.steps;
+    if (!s.length || this.state.source?.type !== "model" || ms < s[0].time - 5400000 || ms > s[s.length - 1].time.getTime() + 5400000) return;
+    let best = 0;
+    s.forEach((st, i) => { if (Math.abs(st.time - ms) < Math.abs(s[best].time - ms)) best = i; });
+    if (best !== this.layers.index) this.showIndex(best);
   }
 
   // The legend, the point card and the map buttons sit above the timeline, and each of them changes height
@@ -214,18 +330,22 @@ class App {
   // run into each other, so the heights are measured and handed to it:
   //   --tl-h   the timeline
   //   --mid-h  what a phone stacks on the timeline (the point card when one is open, else the legend) plus its gap
+  //   --place-h  the Sky view's place card, whose sentence about the clouds takes one line or four
   bindDock() {
     const root = document.documentElement.style;
     let raf = 0, last = "";
     const measure = () => {
       raf = 0;
-      const tl = this.timeline.el.offsetHeight;
+      const day = this.sky?.isOpen ? this.sky.dayEl?.offsetHeight : 0, tl = day || this.timeline.el.offsetHeight;
       const mid = (this.card.el || this.legend.el).offsetHeight;   // (a hidden legend measures 0)
-      const key = `${tl}|${mid}`;
+      const place = (day && this.sky.titleEl?.offsetHeight) || 0;
+      const key = `${tl}|${mid}|${place}`;
       if (key === last || !tl) return;
       last = key;
       root.setProperty("--tl-h", `${tl}px`);
       root.setProperty("--mid-h", `${mid ? mid + 8 : 0}px`);
+      if (place) root.setProperty("--place-h", `${place}px`);
+      if (day && this.sky) { this.sky.dirty = true; this.sky.kick?.(); }
     };
     this.dock = () => { if (!raf) raf = requestAnimationFrame(measure); };
     if (typeof ResizeObserver !== "function") { this.dockWatch = this.dock; window.addEventListener("resize", this.dock); measure(); return; }
@@ -236,14 +356,23 @@ class App {
     measure();
   }
 
-  renderAvatar() {
-    const n = (this.user.displayName || this.user.username || "?").trim();
-    this.avatar.replaceChildren(h("span", { class: "avatar" }, n[0].toUpperCase()));
+  renderAvatar() {}
+
+  // what can be drawn over the map: [icon, name, what it is, its setting, on by default, switching it]
+  overlayRows() {
+    const r = this.renderer;
+    return [["alert", "Weather alerts", "Warnings and advisories from the US Weather Service", "alerts", true, (v) => this.alerts.setEnabled(v)],
+      ["bolt", "Lightning", "Strikes as they happen, seen from space", "lightning", false, (v) => this.setLightning(v)],
+      ["front", "Fronts", "Where air masses meet, drawn by forecasters", "fronts", false, (v) => this.setFronts(v)],
+      ["cloud", "Clouds now", "The latest satellite clouds on the globe", "liveClouds", true, (v) => (v ? this.loadLiveClouds() : this.clearLiveClouds())],
+      ["wind", "Moving wind", "Streaks that flow with the wind, on wind maps", "particles", true, () => this.layers.show(this.layers.index, { crossfade: false })],
+      ["pin", "Place names", "Cities and towns", "cities", true, (v) => this.overlay.setShowCities(v)],
+      ["map", "County lines", "When zoomed in", "counties", true, (v) => r.setLineStyle("base:counties", { visible: v })]];
   }
 
   layersMenu(btn) {
     const r = this.renderer;
-    const menu = h("div", { class: "popover layersmenu glass-strong", role: "dialog", "aria-label": "Map layers" });
+    const menu = h("div", { class: "popover layersmenu panel", role: "dialog", "aria-label": "What to draw on the map" });
     $("#ui").append(menu);
     const row = (ic, title, sub, key, def, apply) => {
       const on = this.prefs[key] ?? def;
@@ -274,16 +403,11 @@ class App {
           render();
         } }, l)));
       menu.replaceChildren(h("div", { style: { padding: "6px 6px 4px" } }, modeSeg),
-        h("div", { class: "lsub" }, "Base map"),
+        h("div", { class: "lsub" }, "Under the weather"),
         h("div", { style: { padding: "0 6px 6px" } }, bmSeg),
-        row("alert", "Weather alerts", "NWS warnings and advisories", "alerts", true, (v) => this.alerts.setEnabled(v)),
-        row("bolt", "Lightning", "Live GOES satellite strikes; follows radar loops", "lightning", false, (v) => this.setLightning(v)),
-        row("front", "Fronts", "WPC analysis and 48-hour forecast fronts", "fronts", false, (v) => this.setFronts(v)),
-        row("cloud", "Live clouds", "Latest satellite clouds on the globe", "liveClouds", true, (v) => (v ? this.loadLiveClouds() : this.clearLiveClouds())),
-        row("wind", "Wind animation", "Flowing particles on wind layers", "particles", true, () => this.layers.show(this.layers.index, { crossfade: false })),
-        row("pin", "Place labels", "Cities and towns", "cities", true, (v) => this.overlay.setShowCities(v)),
-        row("map", "County lines", "When zoomed in", "counties", true, (v) => r.setLineStyle("base:counties", { visible: v })));
-      if (pwa.canInstall() && !pwa.isStandalone()) menu.append(h("button", { class: "lrow", onclick: () => pwa.install() }, h("span", { html: icon("download", 18) }), h("span", { class: "tt" }, h("b", {}, "Install app"), h("small", {}, "Full screen, faster start, notifications"))));
+        h("div", { class: "lsub" }, "Drawn on top"),
+        ...this.overlayRows().map((x) => row(...x)));
+      if (pwa.canInstall() && !pwa.isStandalone()) menu.append(h("button", { class: "lrow", onclick: () => pwa.install() }, h("span", { html: icon("download", 18) }), h("span", { class: "tt" }, h("b", {}, "Install Mammatus"), h("small", {}, "Full screen, faster start, notifications"))));
     };
     btn.addEventListener("click", () => {
       const open = !menu.classList.contains("open");
@@ -359,38 +483,75 @@ class App {
     this.renderer.poke();
   }
 
-  // Sky view for a point (the selected one, else the map centre)
-  openSky(p = null) {
+  // The sky over a place (the selected one, else yours). at: a time (s since 1970); moment: "set", "rise", "dark"
+  openSky(p = null, { at = null, moment = null } = {}) {
     const cam = this.renderer.camera;
-    p ||= this.selected || { lat: cam.lat, lon: cam.lon, name: this.nearestCity(cam.lat, cam.lon, 25)?.name || null };
+    p ||= this.homePlace();
     if (!p.name) p = { ...p, name: this.nearestCity(p.lat, p.lon, 25)?.name || null };
     this.selected = p;
-    cam.flyTo({ lon: p.lon, lat: p.lat, zoom: Math.max(Math.min(cam.zoom, 8.2), 7.6) }, 650);
-    this.renderer.poke();
-    this.sky.enter(p)?.catch?.((err) => toastError(err, "Sky view isn't available"));
+    this.learn.close();
+    if (this.drawer.isOpen()) this.drawer.close();
+    if (!this.sky.isOpen) { cam.flyTo({ lon: p.lon, lat: p.lat, zoom: Math.max(Math.min(cam.zoom, 8.2), 7.6) }, 650); this.renderer.poke(); }
+    const then = () => { const s = this.sky; if (!s.isOpen) return; if (moment) s.goTo?.(moment, at); else if (at) s.setTime?.(at, { sweep: true }); };
+    this.sky.enter(p)?.then?.(then, (err) => toastError(err, "Sky view isn't available"));
   }
 
-  locate() {
-    if (!navigator.geolocation) return toast("Location isn't available in this browser", { type: "error" });
+  // Your location, then: its sky, its forecast (tab), kept as your place (save), or the card on the map
+  locate(mode = {}) {
+    if (!navigator.geolocation) return toast("This browser can't tell where it is", { body: "Search for your place instead.", type: "error" });
     navigator.geolocation.getCurrentPosition((pos) => {
       const { latitude: lat, longitude: lon } = pos.coords;
-      this.selectPoint({ lat, lon, name: this.nearestCity(lat, lon)?.name || "My location" }, { fly: true, card: true });
-    }, (err) => toast("Couldn't get your location", { body: err.code === 1 ? "Location permission was denied." : "Try again in a moment.", type: "error" }), { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 });
+      this.goPlace({ lat, lon, name: this.nearestCity(lat, lon)?.name || "Where I am" }, mode);
+      mode.then?.();
+    }, (err) => { toast("Couldn't find where you are", { body: err.code === 1 ? "This site isn't allowed to use your location. Search for your place instead." : "Try again in a moment, or search for your place.", type: "error" }); if (mode.save) mode.then?.(); }, { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 });
+  }
+
+  // a place someone picked, and what they were doing when they picked it
+  goPlace(p, mode = {}) {
+    if (mode.then && !mode.save) { mode.then(p); return; }
+    if (mode.save) this.keepPlace(p);
+    if (mode.sky || (this.at === "sky" && !mode.forecast)) { this.selected = p; if (this.sky.isOpen) this.sky.setPoint(p); else this.openSky(p); return; }
+    if (mode.forecast || mode.tab || this.at === "forecast") { this.selectPoint(p, { fly: true, tab: mode.tab || "forecast" }); return; }
+    this.learn.close();
+    this.selectPoint(p, { fly: true, card: !mode.save });
+  }
+
+  async keepPlace(p) {
+    try {
+      await API.post("/points", { name: p.name || "Home", lat: p.lat, lon: p.lon, elev: p.elev ?? null });
+      await this.loadPoints();
+      toast("Saved as your place", { body: p.name || "", type: "ok" });
+    } catch (err) { toastError(err, "Couldn't save your place"); }
+  }
+
+  async toggleSave(p) {
+    const saved = this.savedPoint(p);
+    try {
+      if (saved) { await API.del(`/points/${saved.id}`); toast("Removed from your places"); }
+      else {
+        const name = await promptDialog("Save this place", { value: p.name || "", placeholder: "Home, Cabin, Work…" });
+        if (!name) return;
+        await API.post("/points", { name, lat: p.lat, lon: p.lon, elev: p.elev ?? null });
+        toast("Saved", { body: `${name} is one of your places.`, type: "ok" });
+      }
+      await this.loadPoints();
+    } catch (err) { toastError(err); }
   }
 
   // ------------------------------------------------------------------ source & time
   async setSource(src, { fhrTarget = null } = {}) {
     this.stopPlay();
+    if (src.type === "model") this._model = src.best ? "best" : src.model;
     this.state.source = src;
-    this.picker.updatePill();
+    this.renderChips();
     this.legend.render();
     this.updateAttribution();
-    if (src.type === "model") this.savePref("lastSource", { type: "model", model: src.model, product: src.product });
+    if (src.type === "model") this.savePref("lastSource", { type: "model", model: src.model, product: src.product, best: !!src.best });
     else this.savePref("lastSource", src);
     if (src.type === "model") this.savePref("lastProduct", src.product);
     // live clouds are the satellite layer itself when a satellite product is chosen
     if (src.type !== "sat") { if (this.prefs.liveClouds !== false) this.loadLiveClouds(); else this.clearLiveClouds(); }
-        try { await this.layers.setSource({ ...src, fhr: fhrTarget }); } catch (err) { toastError(err, "Couldn't load that layer"); }
+    try { await this.layers.setSource({ ...src, fhr: fhrTarget }); } catch (err) { toastError(err, "Couldn't load that layer"); }
     if (this.alerts?.enabled) this.alerts.draw();
     this.syncOverlays(null);
     this.updateHash();
@@ -399,12 +560,11 @@ class App {
   bindLayers() {
     const L = this.layers;
     L.addEventListener("steps", (e) => {
-      const s = e.detail;
-      if (this.freeTime != null && (!s.length || this.freeTime < s[0].time || this.freeTime > s[s.length - 1].time)) this.freeTime = null;
-      this.timeline.setSteps(s);
+      this.timeline.setSteps(e.detail);
     });
     L.addEventListener("index", (e) => {
       this.timeline.setIndex(e.detail.index, e.detail.step);
+      this.legend.renderSource();
       this.updateHash();
       this.syncOverlays(this._lastIndex);
       this._lastIndex = e.detail.index;
@@ -421,49 +581,22 @@ class App {
     L.addEventListener("error", (e) => {
       const { status, message } = e.detail;
       if (this.playing) return;
-      if (status === 404) toast("This hour isn't available yet", { body: "The model may still be publishing it.", type: "error", ms: 3000 });
-      else if (status !== 0) toast("Couldn't build this frame", { body: message, type: "error" });
+      if (status === 404) toast("This hour isn't in yet", { body: "The forecast is still arriving.", type: "error", ms: 3000 });
+      else if (status !== 0) toast("Couldn't draw this hour", { body: message, type: "error" });
     });
   }
 
-  showIndex(i, { scrub = false, free = false } = {}) {
+  showIndex(i, { scrub = false } = {}) {
     if (!scrub) this.stopPlay();
-    if (!free) this.freeTime = null;
     this.layers.show(i, { crossfade: !scrub });
   }
 
-  // With the Sky view open the timeline isn't held to the model's hours: it can sit on any minute, and the
-  // sky (clouds blended between the hours either side, the sun and moon exactly placed) follows. The map
-  // keeps showing the nearest hour.
-  scrubTo(ms) {
-    const s = this.layers.steps;
-    if (!s.length) return;
-    const t = clamp(Math.round(ms / 60000) * 60000, s[0].time.getTime(), s[s.length - 1].time.getTime());
-    let best = 0, bd = Infinity;
-    s.forEach((st, i) => { const d = Math.abs(st.time - t); if (d < bd) { bd = d; best = i; } });
-    // landing on a step is just that step
-    this.freeTime = Math.abs(s[best].time - t) < 30000 ? null : t;
-    if (best !== this.layers.index) { this.showIndex(best, { scrub: true, free: true }); return; }
-    this.timeline.setIndex(best, s[best]);
-    this.sky?.onTime?.();
-    this.updateHash();
-  }
-
-  // the time the timeline is at: a step's, or the minute between steps it was dragged to
-  timelineTime() { return this.freeTime ?? this.layers.step()?.time?.getTime() ?? Date.now(); }
-
-  nudgeTime(min) { this.stopPlay(); this.scrubTo(this.timelineTime() + min * 60000); }
+  // the time the map is at (ms)
+  timelineTime() { return this.layers.step()?.time?.getTime() ?? Date.now(); }
 
   stepBy(d) {
-    const s = this.layers.steps, n = s.length;
-    if (!n) return;
-    // from between two steps, the step on that side
-    if (this.freeTime != null) {
-      const t = this.freeTime;
-      const i = d > 0 ? s.findIndex((st) => st.time > t) : s.findLastIndex((st) => st.time < t);
-      if (i >= 0) { this.showIndex(i); return; }
-    }
-    this.showIndex((this.layers.index + d + n) % n);
+    const n = this.layers.steps.length;
+    if (n) this.showIndex((this.layers.index + d + n) % n);
   }
 
   jumpToNow() {
@@ -481,8 +614,6 @@ class App {
   startPlay() {
     if (this.layers.steps.length < 2) return;
     this.playing = true;
-    // from between two steps, playing starts at the nearest one
-    if (this.freeTime != null) { this.freeTime = null; this.timeline.setIndex(this.layers.index, this.layers.step()); this.sky?.onTime?.(); }
     this.renderer.poke();
     this.timeline.setPlaying(true);
     this.layers.prefetch();
@@ -500,25 +631,11 @@ class App {
         if (!this.playing) return;
         this.timeline.setPlaying(true, false);
       }
-      // with the Sky view open the timeline keeps its pace: the next hour's sky is fetched before the step,
-      // and the step after waits until the clouds have finished moving into this one
-      const sky = this.sky?.isOpen ? this.sky : null;
-      if (sky) {
-        const wait = sky.ensure(L.steps[next].time);
-        let late = false;
-        const spin = setTimeout(() => { late = true; this.timeline.setPlaying(true, true); }, 250);
-        await wait;
-        clearTimeout(spin);
-        if (!this.playing) return;
-        if (late) this.timeline.setPlaying(true, false);
-      }
       const t0 = performance.now();
       await L.show(next);
       if (!this.playing) return;
       this.renderer.poke();
-      if (sky?.isOpen) await sky.shown();
-      if (!this.playing) return;
-      this._play = setTimeout(tick, Math.max(sky ? 0 : 30, hold - (performance.now() - t0)));
+      this._play = setTimeout(tick, Math.max(30, hold - (performance.now() - t0)));
     };
     this._play = setTimeout(tick, 60);
   }
@@ -565,6 +682,7 @@ class App {
       this.lightning?.onCameraSettled();
       this.saveView();
       this.updateHash();
+      this.keepBest();
       if (Math.abs(this._tlLat - cam.lat) > 8 || Math.abs(this._tlLon - cam.lon) > 15) { this._tlLat = cam.lat; this._tlLon = cam.lon; this.timeline.setSteps(this.layers.steps); this.timeline.setIndex(this.layers.index, this.layers.step()); }
     }, 260);
     this._tlLat = cam.lat; this._tlLon = cam.lon;
@@ -580,6 +698,18 @@ class App {
     }
   }
 
+  // The best forecast depends on where you look: move to a place the sharp model doesn't cover (or back), and it
+  // is put together again, at the same hour
+  keepBest() {
+    const s = this.state.source;
+    if (s?.type !== "model" || !s.best || this.playing) return;
+    const now = bestSteps(this, s.product), had = this.layers.steps;
+    if (!now.length || (had.length && now[0].model === had[0].model && now[0].run === had[0].run)) return;
+    const src = { ...s, model: now[0].model, run: now[0].run };
+    this.state.source = src;
+    this.layers.setSource(src).then(() => this.legend.renderSource(), () => {});
+  }
+
   hover(p) {
     if (!p || this.mobile()) { this.readout.classList.remove("on"); this.legend.hover(null); return; }
     const ll = this.renderer.camera.unproject(p.x, p.y);
@@ -592,19 +722,36 @@ class App {
     this.legend.hover(v.value ?? v.speed ?? null);
   }
 
-  formatSample(v, big = false) {
+  // the map's value at a spot, for people: { map, value, unit, words }
+  describe(v) {
+    const s = this.state.source, info = mapInfo(s, this.catalog);
+    if (!s || !info) return null;
+    const cm = s.type === "radar" ? this.catalog.colormaps.mrms : this.catalog.colormaps[this.layers.product()?.cmap], kind = cm?.unit;
+    if (v.cat != null) {
+      if (v.rate < 0.01 || v.cat === 0) return { map: info.name, value: "Dry", unit: "", words: "" };
+      return { map: info.name, value: cm.categories?.find((c) => c.id === v.cat)?.name || "Precipitation", unit: "", words: `${v.rate < 1 ? "Light" : v.rate < 4 ? "Steady" : v.rate < 12 ? "Heavy" : "Very heavy"}, ${fmt("rate", v.rate)}` };
+    }
+    if (v.speed != null) return { map: info.name, value: fmt("wind", v.speed, { unit: false }), unit: label("wind"), words: `${inWords("wind", v.speed, s.product)}, from the ${compass(v.dir)}` };
+    if (kind === "refl" && v.value < 5) return { map: info.name, value: "Dry", unit: "", words: "Nothing falling" };
+    if (kind === "temp") return { map: info.name, value: `${Math.round(toDisplay("temp", v.value))}°`, unit: "", words: inWords("temp", v.value, s.product) };
+    if (SAID.has(kind)) return { map: info.name, value: inWords(kind, v.value, s.product), unit: "", words: fmt(kind, v.value), said: true };
+    return { map: info.name, value: fmt(kind, v.value, { unit: false }), unit: label(kind), words: inWords(kind, v.value, s.product) };
+  }
+
+  formatSample(v) {
     const s = this.state.source;
     if (!s) return "";
     const cm = s.type === "radar" ? this.catalog.colormaps.mrms : this.catalog.colormaps[this.layers.product()?.cmap];
     const kind = cm?.unit;
-    const sm = (t) => (big ? `<small>${t}</small>` : `<small>${t}</small>`);
+    const sm = (t) => `<small>${t}</small>`;
     if (v.cat != null) {
       if (v.rate < 0.01 || v.cat === 0) return `Dry`;
       const name = cm.categories?.find((c) => c.id === v.cat)?.name || "Precip";
       return `${name}${sm(fmt("rate", v.rate))}`;
     }
     if (v.speed != null) return `${fmt("wind", v.speed, { unit: false })}${sm(`${label("wind")} ${compass(v.dir)}`)}`;
-    if (kind === "refl" && v.value < 5) return `—${sm("no echo")}`;
+    if (kind === "refl" && v.value < 5) return "Dry";
+    if (SAID.has(kind)) return `${inWords(kind, v.value, s.product)}${sm(fmt(kind, v.value))}`;
     if (kind === "temp") return `${Math.round(toDisplay("temp", v.value))}°${sm(label("temp"))}`;
     return `${fmt(kind, v.value, { unit: false })}${sm(label(kind))}`;
   }
@@ -633,7 +780,7 @@ class App {
       this.card.close(false);
       this.drawer.setPoint(p);
       this.drawer.open(tab);
-    } else if (this.drawer.isOpen() && ["forecast", "sounding", "alerts"].includes(this.drawer.tab)) {
+    } else if (this.drawer.isOpen() && ["forecast", "charts", "sounding", "alerts"].includes(this.drawer.tab)) {
       this.drawer.setPoint(p);
       this.drawer.show(this.drawer.tab);
     }
@@ -641,6 +788,7 @@ class App {
 
   onDrawer(open) {
     document.body.classList.toggle("drawer-open", open);
+    this.renderPlace();
     if (open && this.mobile()) this.card.close(false);
   }
 
@@ -708,7 +856,7 @@ class App {
       if (!(quiet && mode === "step")) this.lightning.sync({ mode, T, prevT, window, spread });
     }
     if (this.fronts.enabled) {
-      const modelCenters = s.type === "model" && (L.product()?.contours || []).some((c) => c.hilo && c.models.includes(s.model));
+      const modelCenters = s.type === "model" && (L.product()?.contours || []).some((c) => c.hilo && c.models.includes(L.modelOf()));
       this.fronts.sync(T * 1000, { centers: !modelCenters });
     }
   }
@@ -776,6 +924,7 @@ class App {
     this.runs = runs;
     const s = this.state.source;
     if (s?.type !== "model") return;
+    if (s.best) { if (Object.keys(runs).some((m) => runs[m]?.[0]?.run !== old[m]?.[0]?.run || runs[m]?.[0]?.steps.length !== old[m]?.[0]?.steps.length)) this.freshBest(s); return; }
     const latest = runs[s.model]?.[0];
     const cur = runs[s.model]?.find((r) => r.run === s.run);
     const prevCur = old[s.model]?.find((r) => r.run === s.run);
@@ -787,6 +936,15 @@ class App {
       toast(`New ${this.model(s.model).short} ${runLabel(latest.run).split(" ")[0]} run`, { body: `${latest.steps.length} hours ready.`, action: { label: "Load", fn: () => this.setSource({ ...s, run: latest.run, pinned: false }) }, ms: 9000 });
     }
     if (this.picker.el.classList.contains("open")) this.picker.render();
+  }
+
+  // newer hours are in: the best forecast takes them up by itself, without jumping to another time
+  freshBest(s) {
+    const now = bestSteps(this, s.product), sig = (l) => l.map((x) => x.id).join();
+    if (!now.length || sig(now) === sig(this.layers.steps) || this.playing) return;
+    const src = { ...s, model: now[0].model, run: now[0].run };
+    this.state.source = src;
+    this.layers.setSource(src).then(() => this.legend.renderSource(), () => {});
   }
 
   onRun({ model, run }) {
@@ -826,7 +984,9 @@ class App {
   handleDeepLink(params = null) {
     const hp = params || hashParams();
     // a link that picks the view wins over the first-visit fly-in, which is still on a timer at startup
-    if (["point", "alert", "ll", "sky"].some((k) => hp.has(k))) this.introFly = false;
+    if (["point", "alert", "ll", "sky", "go"].some((k) => hp.has(k))) this.introFly = false;
+    // (straight to one of the four places: the home-screen icon's shortcuts)
+    if (PLACES.some(([id]) => id === hp.get("go"))) { setTimeout(() => this.go(hp.get("go")), 300); return; }
     if (hp.get("sky")) {
       const [lat, lon] = hp.get("sky").split(",").map(Number);
       const same = this.sky.isOpen && this.sky.p && Math.abs(this.sky.p.lat - lat) < 1e-3 && Math.abs(this.sky.p.lon - lon) < 1e-3;
@@ -870,7 +1030,8 @@ class App {
     const s = this.state.source, cam = this.renderer.camera;
     if (!s) return;
     const p = {};
-    if (s.type === "model") { p.m = s.model; p.p = s.product; if (s.pinned) p.r = s.run; const st = this.layers.step(); if (st) p.f = st.fhr; }
+    if (s.type === "model" && s.best) { p.m = "best"; p.p = s.product; const st = this.layers.step(); if (st) p.t = Math.round(st.time / 1000); }
+    else if (s.type === "model") { p.m = s.model; p.p = s.product; if (s.pinned) p.r = s.run; const st = this.layers.step(); if (st) p.f = st.fhr; }
     else p.layer = s.type === "radar" ? "radar" : `sat:${s.product}`;
     p.ll = `${cam.lat.toFixed(2)},${cam.lon.toFixed(2)},${cam.zoom.toFixed(1)}`;
     if (p.layer && p.layer.startsWith("sat")) delete p.layer;
@@ -882,7 +1043,7 @@ class App {
     if (this.sky?.isOpen) return;
     const s = this.state.source;
     let t = "";
-    if (s?.type === "model") { const m = this.model(s.model); t = `${m.name}${m.attribution ? ` · ${m.attribution}` : " · NOAA"}`; }
+    if (s?.type === "model") { const m = this.model(this.layers?.modelOf?.() || s.model) || this.model(s.model); t = `${m.name}${m.attribution ? ` · ${m.attribution}` : " · NOAA"}`; }
     else if (s?.type === "radar") t = "NOAA MRMS";
     else if (s?.type === "sat") t = this.catalog.satAttribution;
     if (this.prefs.liveClouds !== false && s?.type !== "sat") t += " · Clouds: SSEC RealEarth";
@@ -897,17 +1058,20 @@ class App {
   bindKeys() {
     document.addEventListener("keydown", (e) => {
       if (e.target.closest("input, textarea, select, [contenteditable]") || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (document.querySelector(".modal-back")) return;
-      if (this.sky?.key(e)) { e.preventDefault(); return; }
+      if (document.querySelector(".modal-back, .welcome, .tour")) return;
       const k = e.key;
+      if (k === "/") { e.preventDefault(); this.search.open(this.at === "sky" ? { sky: true } : {}); return; }
+      if (k === "?") { e.preventDefault(); this.go("learn"); return; }
+      if (k === "m" || k === "M") { this.go("map"); return; }
+      if (this.learn.isOpen()) { if (k === "Escape") this.learn.goBack(); return; }
+      if (this.sky?.key(e)) { e.preventDefault(); return; }
       if (k === " ") { e.preventDefault(); this.togglePlay(); }
-      else if (k === "ArrowRight") { e.preventDefault(); e.shiftKey && this.sky?.isOpen ? this.nudgeTime(5) : this.stepBy(1); }
-      else if (k === "ArrowLeft") { e.preventDefault(); e.shiftKey && this.sky?.isOpen ? this.nudgeTime(-5) : this.stepBy(-1); }
-      else if (k === "/") { e.preventDefault(); this.search.open(); }
+      else if (k === "ArrowRight") { e.preventDefault(); this.stepBy(1); }
+      else if (k === "ArrowLeft") { e.preventDefault(); this.stepBy(-1); }
       else if (k === "l" || k === "L") this.picker.toggle();
       else if (k === "g" || k === "G") this.cycleMode();
-      else if (k === "s" || k === "S") this.openSky();
-      else if ((k === "f" || k === "F") && this.selected) this.selectPoint(this.selected, { tab: "forecast" });
+      else if (k === "s" || k === "S") this.go("sky");
+      else if (k === "f" || k === "F") this.go("forecast");
       else if (k === "+" || k === "=") this.zoomBy(0.6);
       else if (k === "-") this.zoomBy(-0.6);
       else if (k === "Escape") { this.search.close(); this.picker.toggle(false); if (this.card.el) this.card.close(); else if (this.drawer.isOpen()) this.drawer.close(); }
@@ -933,6 +1097,7 @@ class App {
     this.timeline.setSteps(this.layers.steps);
     this.timeline.setIndex(this.layers.index, this.layers.step());
     if (this.drawer.isOpen()) this.drawer.show(this.drawer.tab);
+    if (this.card.el && this.card.p) this.card.loadNow();
   }
 
   async openSettings(section) {

@@ -78,7 +78,7 @@ export class AlertsLayer {
       for (const p of g.parts) { data.set(p, o); o += p.length; }
       const id = `alert:${color}`;
       const rgb = hex(color);
-      this.r.setLines(id, data, { color: [...rgb, 0.95], width: 1.6 + g.rank * 0.35, halo: 2.2, haloColor: [...rgb, 0.22], z: 20 + g.rank });
+      this.r.setLines(id, data, { color: [...rgb, 0.95], width: 1.6 + g.rank * 0.35, halo: 2.2, haloColor: [...rgb, 0.22], far: 0.36, z: 20 + g.rank });
       next.add(id);
     }
     for (const id of this.lineIds) if (!next.has(id)) this.r.setLines(id, null);

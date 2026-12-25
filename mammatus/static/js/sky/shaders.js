@@ -91,7 +91,8 @@ uniform sampler2D u_sunLUT;  // 64x1: light colour by height 0..20 km (sun dippi
 uniform sampler2D u_amb;     // 2x1: mean radiance of the sky dome, and of the sky near the horizon
 uniform float u_elev;        // ground height at the point, km above sea level
 uniform vec2 u_lat0;         // latitude, longitude of the point (deg)
-uniform float u_hazeK;       // how hazy the air is (the side view keeps distant ridges readable)
+uniform float u_hazeK;
+uniform float u_leak;            // the daylight that comes in from the side under cloud, where the sky beyond it is open       // how hazy the air is (the side view keeps distant ridges readable)
 uniform float u_hazeLow;     // ... and its lowest kilometre or two in particular: damp air is hazy, dry air clear
 uniform vec4 u_cut;          // side view: xy horizontal forward, z cut distance (in front of the point), w on
 uniform vec2 u_slab;         // side view: clouds end this far behind the point (x), fading over y
@@ -115,11 +116,13 @@ vec3 skyRim() { return texelFetch(u_amb, ivec2(1, 0), 0).rgb; }
 // air mass along a ray segment for an exponential atmosphere with scale height H (km of sea-level air)
 float airDepth(vec3 ro, vec3 rd, float t, float H) {
   float h0 = max(ro.z + u_elev, 0.0), h1 = max(ro.z + rd.z * t + u_elev, 0.0);
-  if (abs(rd.z) < 0.02) return t * exp(-0.5 * (h0 + h1) / H);
+  // (nearly level: judged by how far it climbs, not by its angle. A degree is 12 km over the length of the sky.)
+  if (abs(h1 - h0) < 0.04 * H) return t * exp(-0.5 * (h0 + h1) / H);
   return H * abs(exp(-h0 / H) - exp(-h1 / H)) / abs(rd.z);
 }
 // in the side view the air in front of the cut plane is not there either: haze starts at the plane
-float hazeDepth(vec3 ro, vec3 rd, float t) {
+// (x: the air itself, y: the haze in its lowest kilometres)
+vec2 hazeDepths(vec3 ro, vec3 rd, float t) {
   if (u_cut.w > 0.5) {
     float den = dot(rd.xy, u_cut.xy);
     if (den > 1e-6) {
@@ -128,7 +131,18 @@ float hazeDepth(vec3 ro, vec3 rd, float t) {
       t -= tc;
     }
   }
-  return (0.011 * airDepth(ro, rd, t, 8.0) + 0.075 * u_hazeLow * airDepth(ro, rd, t, 1.3)) * u_hazeK;
+  return vec2(0.011 * airDepth(ro, rd, t, 8.0), 0.075 * u_hazeLow * airDepth(ro, rd, t, 1.3)) * u_hazeK;
+}
+// What the air in front of something t away does to it: the share of each colour that gets through, and the share
+// of the sky's own glow in that direction that lies in front of it. Air turns blue aside far more readily than
+// red, haze takes all colours alike: so a white cloud far off goes cream, and dark hills go blue long before
+// they go pale. (Less so than for light scattered only once: what is turned aside is partly made up again.)
+vec3 through(vec3 ro, vec3 rd, float t, out vec3 glow) {
+  const vec3 R = vec3(0.66, 1.0, 1.55);
+  vec2 d = hazeDepths(ro, rd, t), D = hazeDepths(ro, normalize(vec3(rd.xy, max(rd.z, 0.02))), 600.0);
+  vec3 a = d.x * R + d.y, all = D.x * R + D.y;
+  glow = min((1.0 - exp(-a)) / max(1.0 - exp(-all), vec3(1e-3)), vec3(1.0));
+  return exp(-a);
 }
 `;
 
@@ -543,7 +557,9 @@ float cloudDensity(vec3 p, float cov, vec4 w1, vec4 w2, float fine, out float h)
   // ... and over a few kilometres too: the lighter and darker reaches of a grey sky
   thin *= mix(1.0, 0.45 + 1.1 * sA, uneven * 0.8);
 
-  // fine erosion: wisps at the base, billows on top, fading out with distance on its own mips
+  // Fine erosion: wisps at the base, billows on top, fading out with distance on its own mips. (A heap's surface
+  // is all lobes, each with smaller ones on it, and deep creases between them: two hundred metres down to
+  // twenty, cut about a third as deep as they are wide.)
   float er = 0.0;
   if (fine > 0.5) {
     float lodD = clamp(log2(gFoot * 64.0 / T_DET), 0.0, 6.0);
@@ -551,13 +567,22 @@ float cloudDensity(vec3 p, float cov, vec4 w1, vec4 w2, float fine, out float h)
     // the detail is pushed around by the larger noise, so its edges curl instead of lining up
     dq += (B.gba - 0.4) * 0.35 * (1.0 - cir);
     vec4 D = textureLod(u_detail, dq, lodD);
-    float dr = sat((D.r - 0.23) / 0.51);
-    float billow = mix(dr, 1.0 - dr, sat(h * 3.5 + grounded));
-    er = mix(mix(0.22, 0.30, cell), 0.42, heap) * mix(billow, sat((D.b - 0.255) / 0.48) * 0.9, cir) * mix(1.0, 0.6, cir);
+    float dr = sat((D.r - 0.23) / 0.51), dg = sat((D.g - 0.21) / 0.54);
+    float turned = sat(h * 3.5 + grounded);
+    float billow = mix(dr, 1.0 - dr, turned);
+    er = mix(0.22, 0.30, cell) * mix(billow, sat((D.b - 0.255) / 0.48) * 0.9, cir) * mix(1.0, 0.6, cir);
+    if (heap > 0.0) {
+      // (the smallest lobes only where they can be seen)
+      float hf = dg;
+      if (gFoot < 0.02) hf = mix(sat((textureLod(u_detail, dq.yzx * 3.7 + 0.31, clamp(log2(gFoot * 64.0 * 3.7 / T_DET), 0.0, 6.0)).r - 0.23) / 0.51), dg, clamp(gFoot / 0.02, 0.0, 1.0));
+      float lobes = (1.0 - dr) * 0.60 + (1.0 - dg) * 0.26 + (1.0 - hf) * 0.14;
+      float wisps = dr * 0.55 + dg * 0.45;
+      er = mix(er, 0.12 + 0.95 * (mix(wisps, lobes, turned) - 0.42), heap);
+    }
     // (the underside of a sheet is finer-grained than its cells: wisps and tatters a hundred metres across)
     gThick *= mix(1.0, 0.7 + 0.6 * dr, uneven * 0.7);
   } else {
-    er = mix(0.11, 0.2, heap) * mix(1.0, 0.6, cir);       // the erosion's average, so light and shade agree with the picture
+    er = mix(0.11, 0.12, heap) * mix(1.0, 0.6, cir);       // the erosion's average, so light and shade agree with the picture
   }
 
   // Far away (and in the light volume's big voxels) the meso noise has been averaged out by its mips. What
@@ -598,9 +623,11 @@ float mammatusDensity(vec3 p) {
   return smoothstep(0.0, 0.18, lobe) * (1.0 - smoothstep(0.0, 30.0, max(e.x, e.y)));
 }
 
-// falling rain and snow: curtains streaked downward, with ragged edges
+// falling rain and snow: curtains streaked downward, with ragged edges, trailing behind the cloud that drops them
+vec2 trail(float z) { return gDir * 0.6 * z; }
 float precipStreak(vec3 p, float snow) {
   float fall = u_fall * mix(1.0, 0.25, snow);
+  p.xy -= trail(p.z);
   vec3 q = vec3((p.xy - gDrift.xy) / mix(1.6, 3.2, snow), (p.z + fall) / mix(12.8, 3.2, snow));
   float s = sat((textureLod(u_noise, q, lodOf(1.6)).r - 0.54) / 0.35);
   float fine = sat((textureLod(u_detail, vec3((p.xy - gDrift.xy) / 0.8, (p.z + fall * 1.25) / 3.2), clamp(log2(gFoot * 64.0 / 0.8), 0.0, 6.0)).g - 0.21) / 0.54);
@@ -631,6 +658,19 @@ vec4 lightVol(vec3 p, out vec3 below) {
   return a;
 }
 float columnTau(vec2 xy) { return texture(u_ctot, 1.0 - abs(mod(xy / BOX + 0.5, 2.0) - 1.0)).g; }
+// How much daylight the air along a stretch of view gets, 1 under open sky (a to b, in the weather's heights).
+// Taken here and there along it and to both sides: haze is lit from all round, and one or two samples would draw
+// every gap in a distant field of cumulus as a bright bar down to the horizon.
+float airLit(vec3 a, vec3 b) {
+  vec2 d = b.xy - a.xy, side = vec2(-d.y, d.x) / max(length(d), 1e-3);
+  float s = 0.0;
+  for (int i = 0; i < 6; i++) {
+    vec3 p = mix(a, b, (float(i) + 0.5) / 6.0), lw;
+    p.xy += side * (mod(float(i), 2.0) * 2.0 - 1.0) * (1.5 + 1.1 * float(i));
+    s += 1.0 / (1.0 + 0.11 * min(lightVol(vec3(p.xy, clamp(p.z, 0.05, ZTOP)), lw).y, columnTau(p.xy)));
+  }
+  return s / 6.0;
+}
 `;
 
 // ------------------------------------------------------------------ bake: the weather volumes
@@ -934,9 +974,11 @@ void main() {
 const ATMOS = /* glsl */ `
 const float RG = 6360.0, RT = 6460.0;
 const vec3 BR = vec3(5.802, 13.558, 33.1) * 1e-3;
+// (haze scatters blue a little more than red, which is what reddens a low sun beyond what the air alone does)
+const vec3 HAZE_TINT = vec3(0.80, 1.0, 1.32);
 const float BMS = 3.996e-3, BME = 4.40e-3;
 const vec3 BO = vec3(0.650, 1.881, 0.085) * 1e-3;
-uniform float u_mie;            // haze amount (1 = a clear day)
+uniform float u_mie;            // haze amount: 1 is an optical depth of 0.005 looking straight up; clear days have 5 to 15, muggy ones 25
 float rayOut(vec3 ro, vec3 rd, float r) {      // distance to where the ray leaves a sphere it is inside (or crosses), -1 if it misses
   float b = dot(ro, rd), c = dot(ro, ro) - r * r, d = b * b - c;
   if (d < 0.0) return -1.0;
@@ -947,10 +989,10 @@ float rayIn(vec3 ro, vec3 rd, float r) {       // distance to where the ray firs
   if (d < 0.0 || b > 0.0) return -1.0;
   return -b - sqrt(d);
 }
-void media(float h, out vec3 sR, out float sM, out vec3 ext) {
+void media(float h, out vec3 sR, out vec3 sM, out vec3 ext) {
   float r = exp(-h / 8.0), m = exp(-h / 1.2) * u_mie, oz = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
-  sR = BR * r; sM = BMS * m;
-  ext = sR + BME * m + BO * oz;
+  sR = BR * r; sM = BMS * m * HAZE_TINT;
+  ext = sR + BME * m * HAZE_TINT + BO * oz;
 }
 vec2 lutUV(float h, float mu) { return vec2(0.5 + 0.5 * mu, clamp(h / (RT - RG), 0.0, 1.0)); }
 `;
@@ -974,7 +1016,7 @@ void main() {
   for (int i = 0; i < N; i++) {
     float nt = (float(i) + 0.3) / float(N) * len, dt = nt - t;
     t = nt;
-    vec3 sR, ext; float sM;
+    vec3 sR, sM, ext;
     media(length(ro + rd * t) - RG, sR, sM, ext);
     tau += ext * dt;
   }
@@ -1007,7 +1049,7 @@ void main() {
       t = nt;
       vec3 p = pos + rd * t;
       float r = length(p);
-      vec3 sR, ext; float sM;
+      vec3 sR, sM, ext;
       media(r - RG, sR, sM, ext);
       vec3 Ts = exp(-ext * dt);
       vec3 sc = sR + sM;
@@ -1063,7 +1105,7 @@ void main() {
     t = nt;
     vec3 p = ro + rd * t;
     float r = length(p), h = r - RG;
-    vec3 sR, ext; float sM;
+    vec3 sR, sM, ext;
     media(h, sR, sM, ext);
     float mus = dot(p, sd) / r;
     vec3 sunT = texture(u_trans, lutUV(h, mus)).rgb;
@@ -1117,6 +1159,7 @@ ${BLUE}
 ${LIGHTVOL}
 uniform vec2 u_res;
 uniform float u_pix;             // radians per pixel
+uniform float u_clock;           // seconds, for the waves
 uniform sampler2D u_skyLUT;
 uniform sampler2D u_moonLUT;
 uniform sampler2D u_ramp;        // side view backdrop: colour by altitude (x) away from / toward the sun (y), as shown on screen
@@ -1124,6 +1167,10 @@ uniform float u_rampK;           // ... over the exposure
 uniform sampler2D u_milky;       // the Milky Way (milkyway.js): equatorial, display colour
 uniform float u_milkyW;          // ... its width in texels
 uniform sampler2D u_day;
+uniform highp sampler2DArray u_land;   // satellite pictures of the land (land.js), each a square around the point
+uniform float u_landHalf[6];     // ... how far each reaches (km)
+uniform vec4 u_landGain[6];      // ... its tone against the others, and whether it is there (a)
+uniform float u_landPx;          // ... and its width in texels
 uniform sampler2D u_nightTex;
 uniform sampler2D u_shadow;      // optical depth of cloud between the ground and the sun, near the point
 uniform float u_shadowSpan;
@@ -1278,22 +1325,168 @@ vec2 cloudLight(vec3 p) {
 // with the light that reaches it, so under a storm or a solid deck the far country goes dull instead of
 // shining through the rain like a clear day's horizon.
 vec3 hazed(vec3 col, vec3 ro, vec3 rd, float t) {
-  float f = 1.0 - exp(-hazeDepth(ro, rd, t));
+  vec3 glow, tr = through(ro, rd, t, glow);
   float t0 = 0.0;
   if (u_cut.w > 0.5) { float den = dot(rd.xy, u_cut.xy); if (den > 1e-6) t0 = clamp((u_cut.z - dot(ro.xy, u_cut.xy)) / den, 0.0, t); }
-  vec3 pa = ro + rd * mix(t0, t, 0.35), pb = ro + rd * t;
-  float lit = 0.5 * (cloudLight(pa).y + cloudLight(pb).y);
+  float lit = airLit(toBox(ro + rd * t0), toBox(ro + rd * t));
   vec3 air = skyColor(normalize(vec3(rd.xy, max(rd.z, 0.02))));
-  air = mix(vec3(dot(air, vec3(0.2126, 0.7152, 0.0722))), air, 0.3 + 0.7 * lit) * mix(0.25, 1.0, lit);
-  return mix(col, air, f);
+  air = mix(vec3(dot(air, vec3(0.2126, 0.7152, 0.0722))), air, 0.3 + 0.7 * lit) * mix(u_leak, 1.0, lit);
+  return col * tr + air * glow;
 }
+
+// An eye takes in the land and the sky above it at once, a camera set for the sky does not: the land is lifted,
+// most when the sun is low and the sky far outshines it.
+uniform float u_lift;
+uniform vec3 u_lid;               // an overcast goes on past the edge of the weather: how closed it is, the slope to its base there, its light
+uniform float u_bounce;          // sunlit clouds standing round a broken sky light the shade between them: how much of that there is
 
 // The Blue Marble's colour for a place. (Read at an explicit level: implicit derivatives are undefined
 // after the trace's loops and early returns, and show up as stray pixels along the screen's diagonal. The
 // texture's texels are kilometres wide.)
 vec3 imagery(vec2 tuv) { return textureLod(u_day, tuv, 0.0).rgb; }
+// (the pictures are in Mercator, at the point's scale: north of it a little stretched, south a little squeezed)
+vec2 landXY(vec2 xy) {
+  float d = xy.y / 6371.0, tl = tan(radians(u_lat0.x));
+  return vec2(xy.x, xy.y + 6371.0 * (0.5 * tl * d * d + (1.0 + 2.0 * tl * tl) / 6.0 * d * d * d));
+}
+// The land itself, as the satellites see it: display colour turned to light. foot is a pixel's width on the
+// ground, and along (km) how far it is stretched away from the eye where the ground is seen at a slant: read
+// at a few places along that, so the land stays sharp across the view and doesn't shimmer.
+// a: 1 where there is a picture, fading out past the last one
+vec4 landAt(vec2 xy, float foot, vec2 along) {
+  vec2 m = landXY(xy);
+  float r = max(abs(m.x), abs(m.y));
+  vec4 acc = vec4(0.0);
+  float left = 1.0;
+  for (int k = 0; k < 6; k++) {
+    float H = u_landHalf[k];
+    if (u_landGain[k].a <= 0.0 || r > H * 0.985) continue;
+    float w = u_landGain[k].a * (k == 5 ? 1.0 - smoothstep(H * 0.8, H * 0.98, r) : 1.0 - smoothstep(H * 0.72, H * 0.97, r));
+    float lod = max(0.0, log2(foot * u_landPx / (2.0 * H)));
+    vec3 c = vec3(0.0);
+    for (int i = 0; i < 3; i++) {
+      vec2 uv = (m + along * (float(i) - 1.0) * 0.33) / (2.0 * H) + 0.5;
+      vec3 t = textureLod(u_land, vec3(uv.x, 1.0 - uv.y, float(k)), lod).rgb;
+      c += t * t * (0.35 + 0.65 * t);
+    }
+    acc += vec4(c / 3.0 * u_landGain[k].rgb, 1.0) * (w * left);
+    left *= 1.0 - w;
+    if (left < 0.01) break;
+  }
+  return acc;
+}
 // what the ground reflects: those colours (which run dark), lifted to plausible albedos
 vec3 albedoOf(vec3 tex) { return 1.0 - exp(-2.0 * pow(tex, vec3(1.05))); }
+
+// Woods. Where the pictures show trees there are trees: crowns standing on the terrain, from a small pattern of
+// them (woods.js) laid over the country again and again and thinned to what the picture has. Seen from a
+// little above the treetops they are what gives the land its scale, and the skyline its ragged edge.
+uniform sampler2D u_crowns;      // r: how high the leaves reach (of the tallest tree), g: which tree (0..1), ba: the way from its trunk (+-10 m)
+uniform vec4 u_woods;            // how much of them to draw, the tallest tree (km), how far they are drawn (km), how conical they are
+const float CROWN_TILE = 0.2048; // km
+uniform int u_woodSteps;
+uniform float u_woodStride;      // 1, or a little more while the view is moving
+// How wooded a place is, 0..1: worked out from each picture when it came in (WOODMASK_FS) and kept in its alpha,
+// for it is asked at every step of every ray.
+float wooded(vec2 xy, float foot) {
+  // (a clearing round whoever is looking, its edge as uneven as a wood's is)
+  float r = length(xy), open = 1.0;
+  if (r < 0.12) return 0.0;
+  if (r < 0.33) {
+    open = smoothstep(0.15, 0.24, r + 0.10 * (vnoise(xy * 14.0) - 0.5) + 0.04 * (vnoise(xy * 60.0) - 0.5));
+    if (open <= 0.0) return 0.0;
+  }
+  // the finest picture that reaches this far (while it fades in, the one under it as well)
+  vec2 m = landXY(xy);
+  float far = max(abs(m.x), abs(m.y)), sum = 0.0, left = 1.0;
+  for (int k = 0; k < 6; k++) {
+    float H = u_landHalf[k], a = u_landGain[k].a;
+    if (a <= 0.0 || far > H * 0.92) continue;
+    vec2 uv = m / (2.0 * H) + 0.5;
+    sum += left * a * textureLod(u_land, vec3(uv.x, 1.0 - uv.y, float(k)), max(0.0, log2(foot * u_landPx / (2.0 * H)))).a;
+    left *= 1.0 - a;
+    if (left < 0.01) break;
+  }
+  return sum * open;
+}
+// The tree whose crown is over a point. Near by, each is one tree or none: whether it stands is asked where its
+// trunk is, so none is cut in half at a wood's edge. Far off, where a tree is less than a pixel, the pattern's
+// mips give the mean height of the crowns.
+struct Tree { float top; float under; float id; float trunk; float cover; vec2 off; };
+Tree treeAt(vec2 xy, float foot) {
+  Tree T = Tree(0.0, 0.0, 0.0, 1.0, 0.0, vec2(1.0));
+  vec2 uv = xy / CROWN_TILE;
+  float lod = min(log2(max(foot * 512.0 / CROWN_TILE, 1.0)), 5.0);
+  bool one = lod < 1.6;
+  vec4 c = one ? texelFetch(u_crowns, ivec2(fract(uv) * 512.0), 0) : textureLod(u_crowns, uv, lod);
+  if (one && c.r < 0.004) return T;                 // between the crowns: no tree, and so no trunk near
+  vec2 d = one ? (c.ba - 0.502) * 0.020 : vec2(0.0);
+  T.id = c.g;
+  T.off = d;
+  T.trunk = one ? length(d) : 0.004;
+  T.cover = wooded(xy - d, foot);
+  if (T.cover < 0.02) return T;
+  float h = one ? textureLod(u_crowns, uv, lod).r : c.r;
+  // (a tree there is only just wood enough for is a small one. If it stood or didn't by a hair, the rounding of where
+  // its trunk is would decide it anew from point to point, and draw it as a cloud of dots.)
+  T.top = u_woods.y * h * (one ? clamp((T.cover - c.g * 0.98) / 0.07, 0.0, 1.0) : smoothstep(T.cover + 0.04, T.cover - 0.04, c.g * 0.98));
+  // (the hem of a crown, where its outermost leaves run out, would trail to the ground like threads)
+  if (one && T.top < 0.17 * u_woods.y) T.top = 0.0;
+  // a crown starts some way up its trunk, higher at its rim than at its middle, and a bush close to the ground
+  float rr = min(T.trunk / 0.0048, 1.0);
+  T.under = min(u_woods.y * (0.09 + 0.17 * rr * rr), 0.4 * T.top) * (1.0 - smoothstep(0.0010, 0.0030, foot));
+  return T;
+}
+// Where a ray meets the crowns before tEnd (-1.0 if it doesn't). Strides while it is well above them.
+float woodsTrace(vec3 ro, vec3 rd, float tEnd) {
+  float H = u_woods.y, far = min(tEnd, u_woods.z);
+  // Nothing stands in the clearing. Past it, the first place a crown could be is where the ray comes within a
+  // tree's height of the ground, and the terrain's own trace finds that in a few strides.
+  float t = max(0.05, (0.12 - length(ro.xy)) / max(length(rd.xy), 1e-3));
+  if (t >= far) return -1.0;
+  float eT = gEdgeT, eC = gEdgeCov;
+  t = demTrace(ro - vec3(0.0, 0.0, H), rd, t, far, u_pix);
+  gEdgeT = eT; gEdgeCov = eC;
+  if (t < 0.0) return -1.0;
+  float tp = t;
+  for (int i = 0; i < 90; i++) {
+    if (i >= u_woodSteps || t >= far) break;
+    vec3 p = ro + rd * t;
+    float up = p.z - demH(p.xy);
+    if (up > H) {
+      if (rd.z > 0.35 || (rd.z > 0.0 && up > 0.4)) break;
+      tp = t;
+      // (ground no steeper than about 40 degrees against the ray)
+      t += max((up - H) / (0.85 + max(-rd.z, 0.0)), 0.004 + 0.006 * t);
+      continue;
+    }
+    float foot = max(t * u_pix, 0.0004);
+    Tree T = treeAt(p.xy, foot);
+    float c = up - T.top;
+    if (c < 0.0 && up < T.under) {
+      // under the crown: only its trunk can be in the way, and where the ray passes that is known exactly
+      float s = clamp(-dot(T.off, rd.xy) / max(dot(rd.xy, rd.xy), 1e-6), -0.006, 0.006);
+      if (T.top > 0.42 * H && length(T.off + rd.xy * s) < 0.00022) return t + s;
+      c = 0.0015;
+    }
+    if (c < 0.0) {
+      // between the last clear step and here
+      float a = tp, b = t;
+      for (int k = 0; k < 4; k++) {
+        float m = 0.5 * (a + b);
+        vec3 q = ro + rd * m;
+        Tree Q = treeAt(q.xy, foot);
+        float uq = q.z - demH(q.xy);
+        if (uq < Q.top && uq >= Q.under) b = m; else a = m;
+      }
+      return b;
+    }
+    tp = t;
+    // (steps of a metre or two near by, growing with distance; longer over open ground)
+    t += u_woodStride * max(0.0016 + 0.0065 * t, T.cover < 0.02 ? 0.006 + 0.01 * t : 0.35 * c);
+  }
+  return -1.0;
+}
 
 // Lightning's light on the ground: a channel standing over the land lights it like a lamp, a flash in the
 // cloud through the cloud's base, broadly and more softly.
@@ -1310,6 +1503,62 @@ vec3 flashOnGround(vec3 p, vec3 n) {
     e += u_flash[k].w * g * facing;
   }
   return e * u_flashCol * 0.02;
+}
+
+// the crowns where the ray meets them
+vec3 woodsColor(vec3 ro, vec3 rd, float t) {
+  vec3 p = ro + rd * t;
+  float foot = max(t * u_pix, 0.0004), e = max(0.0008, foot);
+  Tree T = treeAt(p.xy, foot);
+  float lod = min(log2(max(foot * 512.0 / CROWN_TILE, 1.0)), 5.0);
+  vec2 g = (vec2(textureLod(u_crowns, (p.xy + vec2(e, 0.0)) / CROWN_TILE, lod).r, textureLod(u_crowns, (p.xy + vec2(0.0, e)) / CROWN_TILE, lod).r)
+            - textureLod(u_crowns, p.xy / CROWN_TILE, lod).r) * u_woods.y;
+  vec2 gg = vec2(demH(p.xy + vec2(0.03, 0.0)) - demH(p.xy - vec2(0.03, 0.0)), demH(p.xy + vec2(0.0, 0.03)) - demH(p.xy - vec2(0.0, 0.03))) / 0.06;
+  // (crowns are clumps of leaves, not smooth domes: their slopes are broken up, and never quite walls)
+  vec2 sl = clamp(g / e, -2.2, 2.2) * (1.0 - smoothstep(0.004, 0.014, foot));
+  float rag = 1.0 - smoothstep(0.0008, 0.0045, foot);
+  // (the clumps are read from above and from two sides, by which way the crown faces here, or they would smear
+  // into brush strokes down its flanks)
+  float ruffle = 0.0;
+  if (rag > 0.0) {
+    vec3 w = vec3(abs(sl.x), abs(sl.y), 0.55);
+    w = w * w / dot(w, w);
+    if (w.x > 0.06) ruffle += w.x * fbm2(p.yz * 780.0 + 3.0, 3);
+    if (w.y > 0.06) ruffle += w.y * fbm2(p.xz * 780.0 + 11.0, 3);
+    if (w.z > 0.06) ruffle += w.z * fbm2(p.xy * 780.0, 3);
+    ruffle = ruffle / max(dot(w, step(vec3(0.06), w)), 0.5) - 0.45;
+  }
+  vec3 n = normalize(vec3(-gg - sl * 0.75 - vec2(ruffle, 0.7 * ruffle) * 2.4 * rag, 1.0));
+  // Near by, a crown is a round thing on a trunk, and is lit like one: its flanks turn away from its middle, its top
+  // faces the sky and its skirts the grass. (By the pattern's heights alone its sides would be striped walls.)
+  float round_ = 1.0 - smoothstep(0.0007, 0.0012, foot);
+  if (round_ > 0.0) {
+    vec3 nd = vec3(T.off / 0.0042, ((p.z - demH(p.xy)) / u_woods.y - 0.40) * 2.4);
+    n = normalize(mix(n, normalize(nd + vec3(ruffle, -0.8 * ruffle, 0.9 * ruffle) * 2.8), 0.8 * round_));
+  }
+  vec4 pic = landAt(p.xy, max(foot, 0.004), vec2(0.0));
+  vec3 alb = 1.0 - exp(-2.6 * pic.rgb / max(pic.a, 1e-3));
+  // (a picture's texel is several trees wide, roofs and roads among them: part of the way to the colour of leaves)
+  float la = dot(alb, vec3(0.30, 0.59, 0.11));
+  alb = mix(alb * min(1.0, 0.13 / max(la, 1e-3)), clamp(la, 0.03, 0.13) * mix(vec3(0.72, 1.18, 0.38), vec3(0.66, 1.16, 0.62), u_woods.w), 0.62);
+  // no two trees quite the same green
+  alb *= mix(vec3(0.72, 0.80, 0.80), vec3(1.36, 1.18, 0.95), fract(T.id * 7.31)) * mix(1.0, 0.45 + 1.25 * (ruffle + 0.45), rag);
+  float hgt = clamp((p.z - demH(p.xy)) / max(u_woods.y * 0.75, 1e-4), 0.0, 1.0);
+  float deep = mix(0.16, 1.0, smoothstep(0.18, 0.95, hgt));           // light doesn't get down between the crowns
+  float trunk = (1.0 - smoothstep(0.0006, 0.0010, T.trunk)) * (1.0 - smoothstep(0.16, 0.24, hgt)) * rag;
+  alb = mix(alb, vec3(0.050, 0.048, 0.036), trunk);
+  deep = mix(deep, 0.34, trunk);
+  vec2 cl = cloudLight(p);
+  vec3 sun = lightColor(p.z + u_elev), dome = skyDome();
+  float sh = cl.x * demSunlit(p, n, u_light, max(foot, 0.03));
+  // leaves let a third of the light through: a crown against the sun glows at its edge
+  float back = pow(max(dot(rd, u_light), 0.0), 3.0) * 0.55;
+  float lit = max(dot(n, u_light), 0.0) * 0.8 + 0.2 * max(u_light.z, 0.0) + back;
+  vec3 E = sun * (lit * sh * deep + max(u_light.z, 0.0) * (max(cl.y - cl.x, 0.0) * 0.8 + u_bounce * (0.4 + 0.6 * deep))) + dome * PI * (0.5 + 0.5 * n.z) * deep * mix(u_leak + 0.03, 1.0, cl.y);
+  alb = mix(alb, vec3(0.75, 0.78, 0.82), u_snow * 0.75 * smoothstep(0.35, 0.8, n.z + 0.3 * ruffle));
+  vec3 col = alb * E / PI;
+  if (u_flash[0].w > 0.001) col += alb * flashOnGround(p, n);
+  return hazed(col * u_lift, ro, rd, t);
 }
 
 // the ground where the ray meets it, t along the ray
@@ -1340,27 +1589,82 @@ vec3 groundColor(vec3 ro, vec3 rd, float t) {
   bool land = max(tex.r, tex.g) > tex.b + 0.06 && tex.r + tex.g + tex.b > 0.54;
   if (asl < 0.0008 && !land) {
     float fres = 0.02 + 0.6 * pow(1.0 - clamp(-rd.z, 0.0, 1.0), 5.0);       // (waves keep it short of a perfect mirror)
-    vec3 mirror = skyColor(normalize(vec3(rd.xy, max(-rd.z, 0.03)))) * mix(0.35, 1.0, cl.y);
+    // (waves near enough to see tilt the mirror; the rest are a roughness)
+    float wv = 1.0 - smoothstep(0.0008, 0.012, foot);
+    vec2 wt = vec2(0.0);
+    if (wv > 0.0) {
+      float w0 = fbm2(p.xy * vec2(70.0, 120.0) + u_clock * 0.02, 3);
+      wt = vec2(fbm2(p.xy * vec2(70.0, 120.0) + vec2(0.4, 0.0) + u_clock * 0.02, 3), fbm2(p.xy * vec2(70.0, 120.0) + vec2(0.0, 0.4) + u_clock * 0.02, 3)) - w0;
+    }
+    vec3 wn = normalize(vec3(-wt * 0.5 * wv, 1.0));
+    vec3 refl = reflect(rd, wn);
+    vec3 mirror = skyColor(normalize(vec3(refl.xy, max(refl.z, 0.03)))) * mix(0.35, 1.0, cl.y);
     vec3 sea = vec3(0.008, 0.026, 0.05) * (sun * max(u_light.z, 0.0) * (cl.x + 0.5 * (cl.y - cl.x)) / PI + dome * cl.y) * 4.0 + mirror * fres * 0.8;
-    sea += sun * cl.x * 0.6 * pow(max(dot(reflect(rd, vec3(0.0, 0.0, 1.0)), u_light), 0.0), 260.0);
+    // the sun's road on the water: every wave that happens to face right flashes it (Cox and Munk's slopes)
+    if (u_light.z > -0.01) {
+      vec3 hv = normalize(normalize(vec3(u_light.xy, max(u_light.z, 0.004))) - rd);
+      float t2 = dot(hv.xy - wn.xy * hv.z, hv.xy - wn.xy * hv.z) / max(hv.z * hv.z, 1e-3), sg = 0.022;
+      float glint = exp(-t2 / sg) / (3.1416 * sg) / (4.0 * max(-rd.z, 0.02) * pow(max(hv.z, 0.05), 4.0));
+      float f2 = 0.02 + 0.98 * pow(1.0 - clamp(dot(-rd, hv), 0.0, 1.0), 5.0);
+      sea += sun * cl.x * min(glint * f2, 6.0) * 0.30;
+    }
     return hazed(sea, ro, rd, t);
   }
   vec3 alb = albedoOf(tex);
   float grain = fbm2(p.xy * 1.7, 3);
+  float slant = clamp(dot(-rd, n), 0.03, 1.0);
+  vec4 pic = landAt(p.xy, foot / sqrt(slant), normalize(rd.xy + 1e-6) * foot / slant);
+  float real = pic.a;
   // land the imagery paints as sea (its texels are 10 km wide: small islands, the shore) takes an earth tone
   alb = mix(alb, vec3(0.085, 0.095, 0.055), clamp((tex.b - max(tex.r, tex.g)) * 6.0, 0.0, 1.0));
   alb *= 0.75 + 0.5 * grain;
-  if (close > 0.0) alb *= mix(1.0, 0.8 + 0.4 * fbm2(p.xy * 37.0, 3), close);     // fields and woods underfoot
   // steep ground is bare rock
   alb = mix(alb, vec3(0.2, 0.185, 0.165) * (0.7 + 0.7 * grain), steep * 0.7);
+  // where there are pictures of the land, that is its colour (they run dark: lifted to what the ground reflects)
+  if (real > 0.0) alb = mix(alb, 1.0 - exp(-2.2 * pic.rgb / max(real, 1e-3)), real);
+  if (close > 0.0) alb *= mix(1.0, 0.72 + 0.56 * fbm2(p.xy * 37.0, 3), close);     // fields and woods underfoot
+  // what the pictures are too coarse for on a slope: ribs of rock and scree running down it
+  float ribs = steep * (1.0 - smoothstep(0.006, 0.03, foot));
+  if (ribs > 0.0) {
+    // (two sets, one for slopes facing east or west and one for north or south, blended by which way this one faces.
+    // One set turned with the slope would be drawn into rings wherever the slope turns.)
+    vec2 w = pow(abs(n.yx) + 1e-4, vec2(3.0)), wr = p.yx * 6.0;
+    w /= w.x + w.y;
+    vec2 k = vec2(0.5), d = vec2(0.0);
+    if (w.x > 0.03) { vec2 q = vec2(p.x * 70.0, p.z * 26.0) + wr; k.x = fbm2(q, 4); d.x = fbm2(q + vec2(0.5, 0.0), 3) - k.x; }
+    if (w.y > 0.03) { vec2 q = vec2(p.y * 70.0 + 31.7, p.z * 26.0) + wr; k.y = fbm2(q, 4); d.y = fbm2(q + vec2(0.5, 0.0), 3) - k.y; }
+    alb *= mix(1.0, 0.42 + 1.25 * dot(k, w), ribs);
+    n = normalize(n + vec3(d * w * 1.6 * ribs, 0.0));
+  }
+  // The clearing round the viewer: too close for the pictures (their texels are metres wide), so it takes their
+  // colour over a wide patch and its texture from here: drifts, tussocks and blades, finer the nearer.
+  float near = u_woods.x * (1.0 - smoothstep(0.0012, 0.0070, foot)) * (1.0 - smoothstep(0.20, 0.42, length(p.xy)));
+  if (near > 0.0) {
+    vec4 wide = landAt(p.xy, 0.075, vec2(0.0));
+    vec3 field = mix(alb, 1.0 - exp(-2.2 * wide.rgb / max(wide.a, 1e-3)), wide.a);
+    float lf = dot(field, vec3(0.30, 0.59, 0.11)), veg = smoothstep(-0.05, 0.12, (field.g - 0.55 * field.r - 0.45 * field.b) / (lf + 0.004));
+    field = mix(field, clamp(lf, 0.045, 0.16) * mix(vec3(1.05, 1.0, 0.70), vec3(0.95, 1.16, 0.46), veg), 0.7);
+    float drift = fbm2(p.xy * 60.0, 3), tuss = fbm2(p.xy * 640.0 + drift * 4.0, 3), blade = vnoise(vec2(p.x + p.y, p.y - p.x) * 4200.0);
+    float fine = 1.0 - smoothstep(0.0003, 0.0016, foot);
+    field *= mix(vec3(0.80, 0.88, 0.80), vec3(1.30, 1.16, 1.02), smoothstep(0.25, 0.70, drift)) * (0.66 + 0.76 * tuss) * mix(1.0, 0.78 + 0.44 * blade, fine);
+    alb = mix(alb, field, near);
+    vec2 tg = vec2(fbm2((p.xy + vec2(0.0005, 0.0)) * 640.0 + drift * 4.0, 3), fbm2((p.xy + vec2(0.0, 0.0005)) * 640.0 + drift * 4.0, 3)) - tuss;
+    n = normalize(n + vec3(-tg * 1.3 * smoothstep(-0.05, 0.45, u_light.z), 0.0) * near);
+  }
   alb = mix(alb, vec3(0.8, 0.83, 0.87), u_snow * smoothstep(0.35, 0.75, n.z));
   float sh = cl.x * demSunlit(p, n, u_light, max(e, foot));
+  if (u_woods.x > 0.0 && foot < 0.004) {          // the floor of a wood
+    float fade = 1.0 - smoothstep(0.002, 0.004, foot);
+    Tree S = treeAt(p.xy + u_light.xy / max(u_light.z, 0.25) * 0.008, max(foot, 0.0004));
+    sh *= 1.0 - 0.85 * fade * smoothstep(0.05, 0.35, S.top / u_woods.y);
+    alb *= 1.0 - 0.45 * fade * S.cover;
+  }
   // direct sun on the slope, the sun's light diffused down through cloud, and the sky (less of it seen from a
   // valley floor than from a ridge, and less again under a deck)
   float open = clamp(1.0 + 2.2 * (p.z - demH(p.xy, max(8.0 * e, 1.5))), 0.6, 1.12);
-  vec3 E = sun * (max(dot(n, u_light), 0.0) * sh + max(u_light.z, 0.0) * max(cl.y - cl.x, 0.0) * 0.8)
-         + dome * PI * (0.5 + 0.5 * n.z) * open * mix(0.3, 1.0, cl.y);
-  vec3 col = alb * E / PI;
+  vec3 E = sun * (max(dot(n, u_light), 0.0) * sh + max(u_light.z, 0.0) * (max(cl.y - cl.x, 0.0) * 0.8 + u_bounce))
+         + dome * PI * (0.5 + 0.5 * n.z) * open * mix(u_leak + 0.03, 1.0, cl.y);
+  vec3 col = alb * E / PI * u_lift;
   if (u_flash[0].w > 0.001) col += alb * flashOnGround(p, n);
   // city lights at night: warm points scattered through the lit area, not a glowing sheet
   if (u_night > 0.005) {
@@ -1428,7 +1732,11 @@ void main() {
     depth = tHit;
   } else {
     tHit = demTrace(ro, rd, max(tCut, 0.0), u_far, u_pix);
-    if (tHit > 0.0) {
+    float tw = u_woods.x > 0.0 ? woodsTrace(ro, rd, tHit > 0.0 ? tHit : u_far) : -1.0;
+    if (tw > 0.0) {
+      col = woodsColor(ro, rd, tw); depth = tw;
+    }
+    else if (tHit > 0.0) {
       col = groundColor(ro, rd, tHit); depth = tHit;
       // The side view draws its air thin, so the scene on the table stays crisp; but seen from the diagram's
       // height the country beyond would then run on to a hard, dark horizon half way up the picture. Far
@@ -1442,6 +1750,9 @@ void main() {
     else {
       col = skyAt(rd, ndc);
       depth = u_far;
+      // (low down, most of what shines is the air of the last few dozen kilometres: under a wide deck it is in shade)
+      if (u_stylize < 0.01 && rd.z < 0.16) col = mix(col, hazed(col, ro, rd, 55.0), smoothstep(0.16, 0.07, rd.z));
+      if (u_lid.x > 0.0) col = mix(col, vec3(u_lid.z), u_lid.x * (1.0 - smoothstep(u_lid.y * 0.9, u_lid.y * 1.7, rd.z)));
       // a skyline this ray cleared by less than a pixel covers part of the pixel: no stair-steps against the
       // sky. Its colour is the slope facing the camera, a texel and a half short of the crest.
       if (gEdgeCov > 0.0) {
@@ -1467,8 +1778,10 @@ uniform vec3 u_camPos;
 uniform float u_dpr;
 uniform float u_vis;
 uniform float u_twinkle;     // seconds
+uniform vec3 u_iwb;          // what undoes the picture's white balance (starlight is white to an eye used to the dark)
 out vec3 v_col;
 out float v_a;
+out float v_big;
 vec3 starColor(float t) {
   t = clamp(t, 2500.0, 25000.0) / 100.0;
   vec3 c;
@@ -1485,11 +1798,14 @@ void main() {
   // fainter stars drown in haze near the horizon, where the air also makes them twinkle
   float ext = exp(-0.25 / max(d.z + 0.03, 0.03));
   float tw = 1.0 + 0.22 * (1.0 - smoothstep(0.1, 0.7, d.z)) * sin(u_twinkle * (3.0 + fract(a_dir.x * 91.7) * 5.0) + a_dir.y * 311.0);
-  // past the catalogue, the faint stars of milkyway.js: fine, dim points that crowd the Milky Way
+  // Each magnitude is 2.5 times fainter than the last; an eye squeezes that to about 1.6. The bright ones are
+  // drawn larger as well, with a glow, and past the catalogue the faint stars of milkyway.js are fine, dim
+  // points that crowd the Milky Way.
   float faint = max(m - 6.5, 0.0);
-  v_a = clamp(pow(10.0, -0.4 * (m - 2.0)) * 0.9 + 0.5 * exp(-faint * 0.36), 0.03, 2.5) * u_vis * ext * step(0.0, d.z) * tw;
-  v_col = starColor(a_mt.y);
-  gl_PointSize = (m < 6.5 ? clamp(3.6 - 0.45 * m, 1.3, 4.5) : mix(2.3, 1.9, min(faint / 4.0, 1.0))) * u_dpr;   // (smaller sprites lose their light to the falloff)
+  v_a = min(1.75 * pow(10.0, -0.205 * (m - 1.0)), 4.0) * u_vis * ext * step(0.0, d.z) * tw;
+  v_col = starColor(a_mt.y) * u_iwb;
+  v_big = 1.0 - smoothstep(0.5, 2.6, m);
+  gl_PointSize = (m < 6.5 ? clamp(4.6 - 0.85 * m, 1.7, 7.0) * (1.0 + 1.5 * v_big) : mix(2.0, 1.7, min(faint / 4.0, 1.0))) * u_dpr;   // (smaller sprites lose their light to the falloff)
 }`;
 
 export const STAR_FS = /* glsl */ `#version 300 es
@@ -1501,12 +1817,45 @@ uniform vec2 u_res;
 uniform float u_far;
 in vec3 v_col;
 in float v_a;
+in float v_big;
 out vec4 o;
 void main() {
   if (texture(u_depth, gl_FragCoord.xy / u_res).r < u_far * 0.99) discard;
   vec2 d = gl_PointCoord * 2.0 - 1.0;
-  float a = exp(-dot(d, d) * 3.5) * v_a;
-  o = vec4(v_col * a * 0.16, 0.0);
+  float r2 = dot(d, d);
+  // a bright star is a hot white core in a faint glow of its own colour
+  float core = exp(-r2 * mix(3.5, 26.0, v_big)), glow = v_big * 0.10 * exp(-r2 * 4.0) * (1.0 - r2 * 0.5);
+  o = vec4((mix(v_col, vec3(dot(v_col, vec3(0.333))), 0.5 * v_big * core) * core * mix(1.0, 1.5, v_big) + v_col * glow) * v_a * 0.16, 0.0);
+}`;
+
+// The constellation figures: thin lines between their stars, which stop a little short of them
+export const FIGURE_VS = /* glsl */ `#version 300 es
+in vec3 a_dir;   // equatorial unit vector
+in float a_at;   // 0 at one star .. 1 at the next
+uniform mat4 u_vp;
+uniform mat3 u_eq;
+uniform vec3 u_camPos;
+out float v_at;
+out float v_up;
+void main() {
+  vec3 d = u_eq * a_dir;
+  gl_Position = u_vp * vec4(u_camPos + d * 3000.0, 1.0);
+  gl_Position.z = gl_Position.w * 0.99999;
+  v_at = a_at; v_up = d.z;
+}`;
+export const FIGURE_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_depth;
+uniform vec2 u_res;
+uniform float u_far;
+uniform vec3 u_col;
+in float v_at;
+in float v_up;
+out vec4 o;
+void main() {
+  if (texture(u_depth, gl_FragCoord.xy / u_res).r < u_far * 0.99) discard;
+  o = vec4(u_col * smoothstep(0.0, 0.12, v_at) * smoothstep(1.0, 0.88, v_at) * smoothstep(-0.01, 0.12, v_up), 0.0);
 }`;
 
 // ------------------------------------------------------------------ volumetric clouds
@@ -1535,6 +1884,7 @@ uniform highp sampler3D u_occ2;  // ... and of 16
 uniform vec4 u_occR;             // half a cell of each: across and up (km)
 uniform vec2 u_jitter;           // which of the 2x2 full-size pixels this frame's rays go through, and sub-pixel jitter
 uniform float u_pixAngle;        // radians per cloud pixel
+uniform float u_grain;           // the share of a step the noise is averaged over: less when many rays will be summed
 uniform sampler2D u_sceneDepth;
 uniform vec2 u_bands[6];
 uniform vec4 u_bDrift[6];
@@ -1606,6 +1956,8 @@ void main() {
   // (the side view cuts the clouds at the same straight plane as the ground, close to the ground: see below)
   float gTop = u_demRange.y * u_demInfo.z - u_zOff + 1.5;
   vec3 dome = skyDome(), rim = skyRim();
+  // (a cloud gathers its skylight from all round, horizon and lit neighbours too: paler than the blue overhead)
+  dome = mix(dome, vec3(dot(dome, vec3(0.2126, 0.7152, 0.0722))), 0.45);
   float mu0 = max(u_light.z, 0.0);
   // the light the ground sends back up: sunlit and skylit earth (snow far more)
   vec3 ground0 = u_groundAlb * (lightColor(0.0) * mu0 / PI + dome);
@@ -1657,7 +2009,7 @@ void main() {
         float ts = hi > 0.0 ? 0.5 * (lo + hi) : t + dt * jit;
         vec3 p = ro + rd * ts;
         // (the noise is read no finer than the steps can follow: a sample stands for its whole step)
-        gFoot = max(max(ts * u_pixAngle, 0.35 * (hi > 0.0 ? min(dt, hi - lo) : dt)), 0.008);
+        gFoot = max(max(ts * u_pixAngle, u_grain * (hi > 0.0 ? min(dt, hi - lo) : dt)), 0.006);
         vec3 uvw; float fade;
         vec4 w1 = weather1(p, uvw, fade);
         float precip = wcDecode(w1.g);
@@ -1696,11 +2048,16 @@ void main() {
           if (precip > 1e-4) {
             // curtains with ragged edges: the model's amounts fade over a 3 km cell, noise in the (logarithmic)
             // amount keeps a shaft from having straight walls
-            float rn = sat((textureLod(u_noise, vec3((p.xy - gDrift.xy) / 6.4, p.z / 12.8) + vec3(0.13, 0.57, 0.91), lodOf(6.4)).r - 0.54) / 0.35);
-            float pe = exp2(min((rn - 0.5) * 8.0, 0.7)) * cutF * fade;
-            if (w2.a < 0.92) sr = precip * (1.0 - w2.a) * pe * 0.9 * (0.25 + 1.5 * precipStreak(p, 0.0));
+            float rn = sat((textureLod(u_noise, vec3((p.xy - trail(p.z) - gDrift.xy) / 6.4, p.z / 12.8) + vec3(0.13, 0.57, 0.91), lodOf(6.4)).r - 0.54) / 0.35);
+            float pe = exp2(min((rn - 0.5) * 5.5, 0.6)) * cutF * fade;
+            if (w2.a < 0.92) sr = precip * (1.0 - w2.a) * pe * 0.9 * (0.5 + 0.9 * precipStreak(p, 0.0));
             if (w2.a > 0.08) ss = precip * w2.a * pe * 9.0 * (0.3 + 1.1 * precipStreak(p, 1.0));
           }
+          // (heavy snow really does hide everything past a few hundred metres; held to about a kilometre, so
+          // there is still a place to look at)
+          float sp = (sr + ss) * 2.5;
+          float held = 1.0 / (1.0 + sp / 3.6);
+          sr *= held; ss *= held;
           se = sc + (sr + ss) * u_ext * 2.5;
         }
         bool hit = se >= 2e-3;
@@ -1744,20 +2101,20 @@ void main() {
         lo = ts + dt * (1.0 - jit);
 
         // ---- light
-        // The cloud between here and the light, at its real shape: a few steps, each three times the last
-        // (50 m to a couple of km), seen ever more coarsely. This is what gives a cloud its form: lobes that
+        // The cloud between here and the light, at its real shape: a few steps, each longer than the last (from
+        // ten metres to a few hundred), seen ever more coarsely. This is what gives a cloud its form: lobes that
         // shade one another, a lit flank and a dark one. Beyond their reach the light volume takes over.
         float tauL = 0.0, reach = 0.25;
         // (Thin cloud casts no shade on itself worth marching for, and a sheet has less form than a heap.)
         int nl = sc < 2.5 || gFoot > 0.6 ? 0 : (gHeap > 0.4 ? u_lightSteps : 2);
         if (nl > 0) {
-          float f0 = gFoot, s0 = 0.0, s1 = (0.06 + 0.02 * jl) * (nl == 2 ? 2.5 : 1.0);
-          for (int k = 0; k < 4; k++) {
+          float f0 = gFoot, s0 = 0.0, s1 = nl == 2 ? 0.17 + 0.05 * jl : max(0.022 + 0.010 * jl, 0.4 * f0), grow = nl == 2 ? 3.0 : 2.35;
+          for (int k = 0; k < 6; k++) {
             if (k >= nl) break;
-            float sm = 0.5 * (s0 + s1), h2;
-            gFoot = max(f0, 0.12 * sm);
-            tauL += cloudSigma(cloudDensity(p + u_light * sm, cov, w1, w2, k == 0 ? 1.0 : 0.0, h2), water) * (s1 - s0);
-            s0 = s1; s1 *= 3.0;
+            float sm = mix(s0, s1, 0.35 + 0.3 * jl), h2;
+            gFoot = max(f0 * 0.7, 0.10 * sm);
+            tauL += cloudSigma(cloudDensity(p + u_light * sm, cov, w1, w2, k < 3 ? 1.0 : 0.0, h2), water) * (s1 - s0);
+            s0 = s1; s1 *= grow;
           }
           gFoot = f0;
           reach = s0;
@@ -1790,11 +2147,15 @@ void main() {
           // two-stream: 1 where the light enters, 1 / (1 + GAM tau) on the far side of the whole cloud
           // (other clouds' shade falls on the whole of this one)
           float shade = 1.0 / (1.0 + GAM * (k == 0 ? lv.a : lw.z));      // (what a deck above lets through, diffused)
-          float slant = mix(0.42, 1.0, mu0);            // towers and flanks catch a low sun that flat tops don't
-          float diffuse = (1.0 + GAM * beyond) / (1.0 + GAM * (depth + beyond));
+          float slant = mix(mix(0.42, 0.66, gHeap), 1.0, mu0);            // towers and flanks catch a low sun that flat tops don't
+          // (in a heap the near cloud counts for more than that: light that enters a lobe leaks out of its sides
+          // long before it has crossed it, so a lobe's far side is far darker than a slab as thick would be)
+          float far = mix(depth, (k == 0 ? lv.z : lw.y) * thickV, gHeap);
+          float form = mix(1.0, 0.60 * exp(-0.33 * tauL) + 0.38 * exp(-0.09 * tauL) + 0.25 * exp(-0.02 * tauL), gHeap);
+          float diffuse = (1.0 + GAM * beyond) / (1.0 + GAM * (far + beyond)) * form;
           // Light also comes straight down from the cloud's top, which under a low sun is a far shorter way
           // through a wide deck than back along the beam (but the top catches that sun at a glancing angle).
-          if (k == 0) diffuse = max(diffuse, max(mu0, 0.06) / slant * (1.0 + GAM * tauDn) / (1.0 + GAM * ((tauUp + tauL) * thickV + tauDn)));
+          if (k == 0) diffuse = max(diffuse, mix(1.0, 0.55, gHeap) * max(mu0, 0.06) / slant * (1.0 + GAM * tauDn) / (1.0 + GAM * ((tauUp + tauL) * thickV + tauDn)));
           diffuse *= shade * ownShade;
           float few = exp(-0.28 * depth) * shade;
           sunTerm += wgt * (ph1 * direct + thick * (phM * 0.55 * few + slant * diffuse * mix(0.22, 0.30, few)));
@@ -1904,7 +2265,9 @@ layout(location = 1) out vec4 oEx;
 
 float sceneAt(vec2 uv) { return texture(u_sceneDepth, uv).r; }
 // whether two distances to what lies behind are the same surface (1) or not (toward 0)
-float agree(float a, float b) { float r = abs(a - b) / max(min(a, b), 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
+// Do two places in the picture lie as far away? (More loosely with distance: along the horizon the ground of one
+// row is miles beyond the next, and held to that each would be left with a ray or two of its own, a dotted line.)
+float agree(float a, float b) { float m = min(a, b), r = abs(a - b) / max(m + 0.06 * m * m, 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
 // where this frame's ray for low-resolution texel i went
 vec2 rayUV(ivec2 i) { return (vec2(i) * 2.0 + u_jitter + 0.5) / u_res; }
 
@@ -2043,7 +2406,7 @@ uniform float u_exposure;
 layout(location = 0) out vec4 o;
 layout(location = 1) out vec4 oEx;
 const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
-float agree(float a, float b) { float r = abs(a - b) / max(min(a, b), 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
+float agree(float a, float b) { float m = min(a, b), r = abs(a - b) / max(m + 0.06 * m * m, 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
 void main() {
   ivec2 px = ivec2(gl_FragCoord.xy);
   ivec2 lim = textureSize(u_cloud, 0) - 1;
@@ -2072,6 +2435,24 @@ void main() {
 
 // The cloud image again at another size (the view adapting its resolution): the history is carried over
 // instead of started afresh, so a change of size never shows as a burst of grain.
+// A satellite picture of the land, with how wooded each spot of it is put into its alpha: dark and green means trees.
+export const WOODMASK_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2DArray;
+uniform sampler2DArray u_land;
+uniform float u_layer;
+uniform float u_lod;              // looked at a few metres at a time
+uniform vec3 u_gain;
+uniform float u_size;
+out vec4 o;
+void main() {
+  vec3 t = textureLod(u_land, vec3(gl_FragCoord.xy / u_size, u_layer), u_lod).rgb;
+  vec3 c = t * t * (0.35 + 0.65 * t) * u_gain;
+  float l = dot(c, vec3(0.30, 0.59, 0.11));
+  float green = (c.g - 0.55 * c.r - 0.45 * c.b) / (l + 0.004);
+  o = vec4(texelFetch(u_land, ivec3(gl_FragCoord.xy, int(u_layer)), 0).rgb, smoothstep(0.02, 0.17, green) * (1.0 - smoothstep(0.045, 0.115, l)));
+}`;
+
 export const COPY_FS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp sampler2D;
@@ -2086,6 +2467,190 @@ void main() {
   vec4 e = texture(u_b, uv);
   // (a resampled pixel stands for fewer samples of its own: new ones refine it quickly)
   oEx = vec4(e.rgb, e.a * 0.5);
+}`;
+
+// ------------------------------------------------------------------ the picture of a still view
+//
+// Building a picture up over frames while the clouds in it move cannot be both clean and sharp: either it
+// remembers few samples (grain), or it remembers many and each is a little out of place (smear, and the more
+// so the longer nobody touches the view). So a view that is being held still is not built up that way. Time
+// inside the picture stands still instead: every ray of one picture (a "key") is marched through the clouds
+// as they will be at one moment a second or so from now, from a different spot in its pixel each frame, and
+// summed (ACC_FS). Finished, it is evened out once (KEY_FS). What is shown is always two finished keys, each
+// slid along its clouds' own drift to the present moment and dissolved from the one into the next (MIX_FS).
+// Nothing is ever resampled twice, so nothing can blur, however long the view is left alone.
+export const ACC_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_cur;          // this frame's rays: light and transmittance ...
+uniform sampler2D u_curEx;        // ... distance, halo, rainbow, (lightning)
+uniform sampler2D u_sceneDepth;
+uniform vec2 u_curRes;            // rays across and up
+uniform vec2 u_res;               // the picture's size
+uniform vec2 u_off;               // where in its cell every ray went this frame (0..1)
+layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 oEx;
+float agree(float a, float b) { float m = min(a, b), r = abs(a - b) / max(m + 0.06 * m * m, 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
+void main() {
+  vec2 pc = gl_FragCoord.xy;
+  ivec2 i = ivec2(floor(pc / u_res * u_curRes - u_off + 0.5));
+  if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i, ivec2(u_curRes)))) discard;
+  vec2 ray = (vec2(i) + u_off) / u_curRes;
+  vec2 d = ray * u_res - pc;
+  float w = exp(-dot(d, d) * 2.4);           // (a small soft brush: a ray speaks for the pixel it went through)
+  if (w < 0.012) discard;
+  // (a ray that stopped on a ridge says nothing of the cloud beside it)
+  w *= agree(texture(u_sceneDepth, ray).r, texture(u_sceneDepth, pc / u_res).r) + 5e-4;
+  vec4 c = texelFetch(u_cur, i, 0), e = texelFetch(u_curEx, i, 0);
+  o = c * w;
+  oEx = vec4(min(e.r, 500.0) * w * (1.0 - c.a), e.g * w, e.b * w, w);
+}`;
+
+export const KEY_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_acc;
+uniform sampler2D u_accEx;
+uniform sampler2D u_sceneDepth;
+uniform vec2 u_res;
+uniform float u_exposure;
+uniform float u_tol;              // how different a neighbour may be and still be taken for grain
+layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 oEx;
+const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+float agree(float a, float b) { float m = min(a, b), r = abs(a - b) / max(m + 0.06 * m * m, 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
+// brightness as it will be seen
+float tone(vec3 c) { float l = dot(c, LUM) * u_exposure; return sqrt(l / (l + 0.35)); }
+void main() {
+  ivec2 px = ivec2(gl_FragCoord.xy), lim = textureSize(u_acc, 0) - 1;
+  float dS = texture(u_sceneDepth, gl_FragCoord.xy / u_res).r;
+  vec4 a = texelFetch(u_acc, px, 0), e = texelFetch(u_accEx, px, 0);
+  // (a pixel no ray came near, or none that saw its ground: its neighbours speak for it)
+  if (e.a < 0.25) {
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+      ivec2 q = clamp(px + ivec2(x, y), ivec2(0), lim);
+      float w = exp(-float(x * x + y * y) * 0.5) * 0.25 * (agree(texture(u_sceneDepth, (vec2(q) + 0.5) / u_res).r, dS) + 1e-3);
+      a += texelFetch(u_acc, q, 0) * w; e += texelFetch(u_accEx, q, 0) * w;
+    }
+  }
+  vec4 c0 = a / max(e.a, 1e-5);
+  // (a lone pixel unlike every one around it is a ray that slipped between two wisps, not a thing in the sky)
+  {
+    vec4 lo = vec4(1e9), hi = vec4(-1e9);
+    float n = 0.0;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+      if (x == 0 && y == 0) continue;
+      ivec2 q = clamp(px + ivec2(x, y), ivec2(0), lim);
+      float wq = texelFetch(u_accEx, q, 0).a;
+      if (wq < 0.05 || agree(texture(u_sceneDepth, (vec2(q) + 0.5) / u_res).r, dS) < 0.5) continue;
+      vec4 c = texelFetch(u_acc, q, 0) / wq;
+      lo = min(lo, c); hi = max(hi, c); n += 1.0;
+    }
+    if (n > 4.0) c0 = clamp(c0, lo, hi);
+  }
+  float l0 = tone(c0.rgb);
+  vec4 s = c0; vec4 se = e; float ws = 1.0;
+  if (c0.a < 0.997 && u_tol > 0.0) {
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+      if (x == 0 && y == 0 || x * x + y * y > 5) continue;
+      ivec2 q = clamp(px + ivec2(x, y), ivec2(0), lim);
+      vec4 eq = texelFetch(u_accEx, q, 0);
+      if (eq.a < 0.05) continue;
+      vec4 c = texelFetch(u_acc, q, 0) / eq.a;
+      float dl = (tone(c.rgb) - l0) / u_tol, dt = (c.a - c0.a) / (1.6 * u_tol);
+      float w = exp(-0.5 * (dl * dl + dt * dt) - float(x * x + y * y) * 0.32);
+      w *= agree(texture(u_sceneDepth, (vec2(q) + 0.5) / u_res).r, dS);
+      s += c * w; ws += w;
+    }
+  }
+  o = s / ws;
+  float op = max(e.a - a.a, 0.0);           // the weight of cloud in the sum
+  oEx = vec4(op > 0.006 * e.a ? min(e.r / op, dS) : dS, e.g / max(e.a, 1e-5), e.b / max(e.a, 1e-5), 1.0);
+}`;
+
+export const MIX_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_k0;           // the key being left ...
+uniform sampler2D u_k0Ex;
+uniform sampler2D u_k1;           // ... and the one being entered
+uniform sampler2D u_k1Ex;
+uniform sampler2D u_sceneDepth;
+uniform mat4 u_invVP;
+uniform mat4 u_vp;
+uniform vec3 u_camPos;
+uniform vec2 u_res;
+uniform vec3 u_t;                 // seconds from each key's moment to now, and how far the dissolve has come
+uniform float u_zOff;
+uniform vec2 u_bands[6];
+uniform vec3 u_bVel[6];           // each layer's drift, km/s
+uniform int u_nbands;
+layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 oEx;
+float agree(float a, float b) { float m = min(a, b), r = abs(a - b) / max(m + 0.06 * m * m, 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
+// Catmull-Rom in five reads, held to the four nearest texels so it can't ring
+vec4 sharp(sampler2D tex, vec2 uv) {
+  vec2 size = u_res, sp = uv * size, t1 = floor(sp - 0.5) + 0.5, f = sp - t1;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2, t12 = (t1 + w2 / w12) / size, t0 = (t1 - 1.0) / size, t3 = (t1 + 2.0) / size;
+  vec4 r = texture(tex, vec2(t0.x, t12.y)) * (w0.x * w12.y) + texture(tex, vec2(t12.x, t0.y)) * (w12.x * w0.y)
+         + texture(tex, t12) * (w12.x * w12.y)
+         + texture(tex, vec2(t3.x, t12.y)) * (w3.x * w12.y) + texture(tex, vec2(t12.x, t3.y)) * (w12.x * w3.y);
+  r /= w0.x * w12.y + w12.x * w0.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  ivec2 b = ivec2(t1), lim = ivec2(size) - 1;
+  vec4 p0 = texelFetch(tex, clamp(b, ivec2(0), lim), 0), p1 = texelFetch(tex, clamp(b + ivec2(1, 0), ivec2(0), lim), 0);
+  vec4 p2 = texelFetch(tex, clamp(b + ivec2(0, 1), ivec2(0), lim), 0), p3 = texelFetch(tex, clamp(b + ivec2(1, 1), ivec2(0), lim), 0);
+  vec4 lo = min(min(p0, p1), min(p2, p3)), hi = max(max(p0, p1), max(p2, p3)), sl = (hi - lo) * 0.15;
+  return clamp(r, lo - sl, hi + sl);
+}
+// where the cloud now at this pixel stood dt seconds ago
+vec2 cameFrom(vec3 rd, float dist, float dt) {
+  vec3 p = u_camPos + rd * min(dist, 400.0);
+  float z = p.z - u_zOff;
+  for (int i = 0; i < 6; i++) { if (i >= u_nbands) break; if (z >= u_bands[i].x - 0.1 && z <= u_bands[i].y + 0.1) { p -= u_bVel[i] * dt; break; } }
+  vec4 c = u_vp * vec4(p, 1.0);
+  return c.w > 0.0 ? c.xy / c.w * 0.5 + 0.5 : vec2(-1.0);
+}
+// a key as it looks from now: x its colour (and transmittance), ex the rest; returns how far it can be trusted here
+float look(sampler2D k, sampler2D kx, vec2 uv, vec3 rd, float dS, float dt, out vec4 c, out vec4 ex) {
+  ex = texture(kx, uv);
+  vec2 q = cameFrom(rd, ex.r, dt);
+  // (looked up again with the distance found there: at the edge of a near cloud the first guess is the sky's)
+  if (all(greaterThan(q, vec2(0.0))) && all(lessThan(q, vec2(1.0)))) q = cameFrom(rd, texture(kx, q).r, dt);
+  vec2 e = 0.5 / u_res;
+  bool off = any(lessThan(q, e)) || any(greaterThan(q, 1.0 - e));
+  float ok = off ? 0.0 : agree(texture(u_sceneDepth, q).r, dS);
+  if (ok < 0.3) { c = texture(k, uv); return off ? 0.02 : 0.15; }
+  c = sharp(k, q); ex = texture(kx, q);
+  return ok;
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res, ndc = uv * 2.0 - 1.0;
+  vec4 a = u_invVP * vec4(ndc, -1.0, 1.0), b = u_invVP * vec4(ndc, 1.0, 1.0);
+  vec3 rd = normalize(b.xyz / b.w - a.xyz / a.w);
+  float dS = texture(u_sceneDepth, uv).r;
+  vec4 c0, e0, c1, e1;
+  float w0 = 0.0, w1 = 0.0;
+  c0 = e0 = c1 = e1 = vec4(0.0);
+  if (u_t.z < 0.999) w0 = look(u_k0, u_k0Ex, uv, rd, dS, u_t.x, c0, e0) * (1.0 - u_t.z);
+  if (u_t.z > 0.001) w1 = look(u_k1, u_k1Ex, uv, rd, dS, u_t.y, c1, e1) * u_t.z;
+  float s = w0 + w1;
+  o = (c0 * w0 + c1 * w1) / max(s, 1e-5);
+  oEx = (e0 * w0 + e1 * w1) / max(s, 1e-5);
+}`;
+
+// two backgrounds, dissolved
+export const FADE_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_a;
+uniform sampler2D u_b;
+uniform float u_s;
+out vec4 o;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  o = u_s <= 0.0 ? texelFetch(u_a, p, 0) : (u_s >= 1.0 ? texelFetch(u_b, p, 0) : mix(texelFetch(u_a, p, 0), texelFetch(u_b, p, 0), u_s));
 }`;
 
 // ------------------------------------------------------------------ final image
@@ -2103,6 +2668,8 @@ uniform sampler2D u_bgDepth;
 uniform sampler2D u_cloud;
 uniform sampler2D u_cloudEx;
 uniform sampler2D u_shadow;
+uniform sampler2D u_shadowB;   // (a still view's shadows dissolve from one map into the next)
+uniform float u_shMix;
 uniform float u_shadowSpan;
 uniform vec3 u_sunDir;
 uniform vec3 u_sunCol;
@@ -2114,26 +2681,83 @@ uniform float u_flashLen[3];   // ... and how far it reaches straight down (a ch
 uniform vec3 u_flashCol;
 uniform sampler2D u_curEx;     // this frame's quarter of the cloud image: a = the lightning in the cloud
 uniform vec2 u_curRes;
-uniform vec2 u_jitter;         // which pixel of each 2x2 block of the cloud image this frame's rays went through
+uniform vec2 u_rayRes;         // the size of the picture those rays were marched for, and ...
+uniform vec2 u_jitter;         // ... which pixel of each 2x2 block of it they went through
 uniform float u_flashOn;
 uniform float u_rays;          // crepuscular ray strength
 uniform float u_far;
 uniform vec3 u_glare;          // the sun's place on screen (uv), and whether it is in front of the camera
 uniform float u_aspect;
 uniform float u_grade;         // how much of the look (contrast, saturation) to apply
+uniform vec3 u_wb;             // white balance
+uniform vec4 u_fall;           // round the viewer: how hard it rains, how hard it snows, seconds, and pixels per radian
+uniform vec2 u_fallWind;       // the wind it falls through (m/s, toward east and north)
 out vec4 o;
 
-// Filmic tone curve. Applied to the brightness and to each channel, and blended: the per-channel curve
-// alone washes strong colour out toward white (a sunset goes pale yellow), the brightness curve alone
-// keeps hue and saturation; between them highlights roll off without losing the sky's colour.
-vec3 curve(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
-float curve1(float x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+// What falls close by, too near for the weather's boxes: drops and flakes on a few upright sheets standing
+// round the viewer at growing distances. A sheet's drops sit in columns; each column falls at its own pace.
+// Looking up they stream out of one point overhead, as they do.
+float h1(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 falling(vec3 rd, float sceneT) {
+  float across = length(rd.xy), az = atan(rd.x, rd.y) / 6.2831853 + 0.5, up = rd.z / max(across, 1e-3);
+  float level = across * 1.6;                                   // (the sheets thin out toward straight up and down)
+  vec2 side = vec2(rd.y, -rd.x) / max(across, 1e-3);            // to the right along the sheet
+  float drift = clamp(dot(u_fallWind, side), -8.0, 8.0);
+  float rain = 0.0, snow = 0.0;
+  for (int i = 0; i < 6; i++) {
+    float D = 2.6 * pow(1.72, float(i));                        // metres
+    if (D * 0.001 > sceneT * across) break;
+    float h = D * up, pix = D / (u_fall.w * across);            // height on the sheet, and a pixel there
+    if (u_fall.x > 0.0) {
+      float cols = floor(6.2831853 * D / (0.085 + 0.012 * D));
+      float speed = 8.0, x = az * cols - h * drift / speed * cols / (6.2831853 * D);
+      float col = floor(x), fx = x - col;
+      float seed = h1(vec2(mod(col, cols), float(i) * 17.0 + 3.0));
+      float y = (h + u_fall.z * speed * (0.85 + 0.3 * seed)) / 3.2 + seed * 31.0, row = floor(y);
+      float k = h1(vec2(mod(col, cols) + 7.0, row + float(i) * 53.0));
+      if (k < u_fall.x) {
+        float wcol = 6.2831853 * D / cols, w = max(0.0016, 0.55 * pix);
+        float dx = (fx - 0.2 - 0.6 * h1(vec2(row, col + 11.0))) * wcol, len = 0.075 + 0.075 * seed;      // (of the row's height)
+        float yy = fract(y);
+        rain += exp(-dx * dx / (w * w)) * smoothstep(0.0, 0.3 * len, yy) * smoothstep(len, 0.75 * len, yy) * min(1.0, 0.0022 / w) * exp(-D * 0.018);
+      }
+    }
+    if (u_fall.y > 0.0) {
+      float cell = 0.26 + 0.055 * D, cols = floor(6.2831853 * D / cell), speed = 1.05 + 0.12 * float(i);
+      float y = (h + u_fall.z * speed) / cell + float(i) * 7.3, row = floor(y);
+      // (the whole flake is where the wind has taken it by now: it stays round)
+      float hc = (row + 0.5 - float(i) * 7.3) * cell - u_fall.z * speed;
+      float side1 = hc * clamp(drift, -3.5, 3.5) / speed + 0.16 * sin(u_fall.z * 0.9 + row * 2.4 + float(i));
+      float x = az * cols - side1 * cols / (6.2831853 * D), col = floor(x);
+      float k = h1(vec2(mod(col, cols) + 3.0, row + float(i) * 71.0));
+      if (k < u_fall.y) {
+        vec2 c = vec2(0.25 + 0.5 * h1(vec2(row, col + 5.0)), 0.25 + 0.5 * h1(vec2(row + 9.0, col)));
+        vec2 dv = (vec2(x - col, y - row) - c) * cell;
+        float r = max(0.0034 * (0.6 + 1.0 * fract(k * 57.0)), 0.75 * pix) + 0.007 * exp(-D * 0.35);        // (the nearest are out of focus)
+        snow += exp(-dot(dv, dv) / (r * r)) * min(1.0, 0.0046 / r) * exp(-D * 0.012);
+      }
+    }
+  }
+  return vec2(rain, snow) * clamp(level, 0.0, 1.0);
+}
+
+// Tone curve: straight through the mid tones, a short toe (shadows stay open) and a long shoulder (a sunlit
+// cloud keeps its modelling almost up to white). Applied to the brightness and to each channel, and blended:
+// the per-channel curve alone washes strong colour out toward white (a sunset goes pale yellow), the
+// brightness curve alone keeps hue and saturation; between them highlights roll off without losing the colour.
+float curve1(float x) {
+  const float a = 1.05, m = 0.22, l0 = 0.297, S0 = 0.517, S1 = 0.532, k = 2.244;
+  float toe = m * pow(max(x, 0.0) / m, 1.16), lin = m + a * (x - m), sh = 1.0 - (1.0 - S1) * exp(-k * (x - S0));
+  float w0 = 1.0 - smoothstep(0.0, m, x), w2 = step(S0, x);
+  return clamp(toe * w0 + lin * (1.0 - w0 - w2) + sh * w2, 0.0, 1.0);
+}
+vec3 curve(vec3 x) { return vec3(curve1(x.r), curve1(x.g), curve1(x.b)); }
 vec3 tonemap(vec3 c) {
   float l = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
   vec3 byLum = c * (curve1(l) / l);
   vec3 byCh = curve(c);
   // bright things still go to white (the sun, a lit cloud top), strong colours in the mid tones stay strong
-  return mix(byCh, min(byLum, vec3(1.0)), 0.55 * (1.0 - smoothstep(0.55, 1.6, l)));
+  return mix(byCh, min(byLum, vec3(1.0)), 0.5 * (1.0 - smoothstep(0.55, 1.6, l)));
 }
 
 // a ring of light at radius r0 (deg) with width w, coloured by wavelength
@@ -2146,14 +2770,14 @@ vec3 ring(float ang, vec3 r0, float w) {
 // centre. Where the ground's outline crosses a texel (a ridge against a cloud deck) plain filtering would
 // smear cloud over the ridge and leave a blocky gap around it, so there the four nearest texels are weighed
 // by how well the ground they saw agrees with the ground at this pixel.
-float agreeD(float a, float b) { float r = abs(a - b) / max(min(a, b), 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
+float agreeD(float a, float b) { float m = min(a, b), r = abs(a - b) / max(m + 0.06 * m * m, 0.1); return 1.0 / (1.0 + 900.0 * r * r); }
 vec4 cloudAt(vec2 uv, float sceneT, out vec4 ex) {
   vec2 f = uv * u_cloudRes - 0.5;
   vec2 i0 = floor(f), w = f - i0;
   vec2 c00 = (i0 + 0.5) / u_cloudRes, c11 = (i0 + 1.5) / u_cloudRes;
   vec4 d = vec4(texture(u_bgDepth, c00).r, texture(u_bgDepth, vec2(c11.x, c00.y)).r,
                 texture(u_bgDepth, vec2(c00.x, c11.y)).r, texture(u_bgDepth, c11).r);
-  vec4 r = abs(d - sceneT) / max(min(d, vec4(sceneT)), 0.1);
+  vec4 m = min(d, vec4(sceneT)), r = abs(d - sceneT) / max(m + 0.06 * m * m, vec4(0.1));       // (as agreeD)
   if (all(lessThan(r, vec4(0.03)))) { ex = texture(u_cloudEx, uv); return texture(u_cloud, uv); }
   vec4 ag = 1.0 / (1.0 + 900.0 * r * r);
   ivec2 lim = ivec2(u_cloudRes) - 1;
@@ -2185,7 +2809,7 @@ vec4 cloudAt(vec2 uv, float sceneT, out vec4 ex) {
 // long before the picture could build up over frames), softened over a few texels (its light is diffuse
 // anyway) and only from rays that saw this pixel's ground.
 float flashAt(vec2 uv, float sceneT) {
-  vec2 f = (uv * u_cloudRes - 0.5 - u_jitter) * 0.5;
+  vec2 f = (uv * u_rayRes - 0.5 - u_jitter) * 0.5;
   vec2 i0 = floor(f);
   ivec2 lim = ivec2(u_curRes) - 1;
   float s = 0.0, ws = 0.0;
@@ -2193,7 +2817,7 @@ float flashAt(vec2 uv, float sceneT) {
     ivec2 ii = clamp(ivec2(i0) + ivec2(x, y), ivec2(0), lim);
     vec2 dd = vec2(ii) - f;
     float bw = exp(-dot(dd, dd) * 0.8);
-    float wt = bw * (agreeD(texture(u_bgDepth, (vec2(ii) * 2.0 + u_jitter + 0.5) / u_cloudRes).r, sceneT) + 1e-4);
+    float wt = bw * (agreeD(texture(u_bgDepth, (vec2(ii) * 2.0 + u_jitter + 0.5) / u_rayRes).r, sceneT) + 1e-4);
     s += texelFetch(u_curEx, ii, 0).a * wt;
     ws += wt;
   }
@@ -2215,15 +2839,14 @@ void main() {
   // (against the sky it takes the sky's own colour there, so far cloud melts into it; but never the brilliance
   // of the sun's or moon's disc or a star behind the cloud, which would shine through as if nothing were there)
   vec3 hazeCol = sceneT >= u_far * 0.99 ? min(bg, rim * 2.0 + 1e-5) : rim * 0.9 + lightColor(1.0) * 0.004;
-  float fh = 1.0 - exp(-hazeDepth(u_camPos, rd, min(ex.r, u_far)));
+  vec3 glow, tr = through(u_camPos, rd, min(ex.r, u_far), glow);
   // (and the haze under cloud glows only with what the cloud lets down: dimmer than under open sky, and grey)
-  if (T < 0.998 && fh > 0.002) {
-    vec3 ph = u_camPos + rd * (0.5 * min(ex.r, 60.0));
-    vec3 lw; vec4 lvh = lightVol(vec3(ph.xy, clamp(ph.z - u_zOff, 0.05, 3.0)), lw);
-    float lit = 1.0 / (1.0 + 0.11 * mix(lw.x, lvh.x, u_sunAbove));
-    hazeCol = mix(vec3(dot(hazeCol, vec3(0.2126, 0.7152, 0.0722))), hazeCol, 0.3 + 0.7 * lit) * mix(0.25, 1.0, lit);
+  if (T < 0.998 && glow.g > 0.002) {
+    vec3 up = vec3(0.0, 0.0, u_zOff);
+    float lit = airLit(u_camPos - up, u_camPos + rd * min(ex.r, 60.0) - up);
+    hazeCol = mix(vec3(dot(hazeCol, vec3(0.2126, 0.7152, 0.0722))), hazeCol, 0.3 + 0.7 * lit) * mix(u_leak, 1.0, lit);
   }
-  vec3 col = bg * T + mix(max(cl.rgb, vec3(0.0)), hazeCol * (1.0 - T), fh);
+  vec3 col = bg * T + max(cl.rgb, vec3(0.0)) * tr + hazeCol * (1.0 - T) * glow;
 
   // light shafts through gaps in the cloud: the haze of the lowest few kilometres, sunlit or in shadow, along
   // the part of the ray that is in it and over the ground the shadow map covers
@@ -2236,19 +2859,20 @@ void main() {
       float mie = 0.0716 * (1.0 - 0.76 * 0.76) / pow(1.0 + 0.5776 - 1.52 * cs, 1.5) + 0.06;
       float acc = 0.0, wsum = 0.0;
       float j = texelFetch(u_blue, ivec2(mod(gl_FragCoord.xy, 64.0)), 0).r;
-      for (int i = 0; i < 8; i++) {
-        float t = mix(t0, tEnd, (float(i) + j) / 8.0);
+      // (closest together near by, where a shaft is wide in the view. Beams dozens of kilometres off run into one
+      // another behind all that haze: there the light volume's broad idea of the shade is the truer one)
+      for (int i = 0; i < 10; i++) {
+        float u = (float(i) + j) / 10.0, t = mix(t0, tEnd, u * u);
         vec3 p = u_camPos + rd * t;
         // trace down the sun's direction to the ground and read the shadow there
         vec2 g = p.xy - u_light.xy / max(u_light.z, 0.07) * max(p.z, 0.0);
         vec2 suv = g / u_shadowSpan + 0.5;
-        float dens = exp(-max(p.z + u_elev, 0.0) / 1.4);
-        // (beyond the shadow map, the light volume's broader idea of the shade)
+        float dens = exp(-max(p.z + u_elev, 0.0) / 1.4 - 0.05 * t) * u;
         vec2 e = abs(suv - 0.5) * 2.0;
-        float in_ = 1.0 - smoothstep(0.8, 1.0, max(e.x, e.y));
+        float in_ = (1.0 - smoothstep(0.8, 1.0, max(e.x, e.y))) * (1.0 - smoothstep(7.0, 20.0, t));
         float lit1 = 0.0;
-        if (in_ < 1.0) { vec3 lw; vec4 lv = lightVol(vec3(g, 0.1), lw); lit1 = exp(-mix(lw.x, lv.x, u_sunAbove)); }
-        if (in_ > 0.0) lit1 = mix(lit1, exp(-texture(u_shadow, suv).r), in_);
+        if (in_ < 1.0) { vec3 lw; vec4 lv = lightVol(vec3(g, 0.1), lw); lit1 = mix(exp(-mix(lw.x, lv.x, u_sunAbove)), 0.6, smoothstep(12.0, 32.0, t)); }
+        if (in_ > 0.0) lit1 = mix(lit1, mix(exp(-texture(u_shadow, suv).r), exp(-texture(u_shadowB, suv).r), u_shMix), in_);
         acc += lit1 * dens; wsum += dens;
       }
       float lit = wsum > 0.0 ? acc / wsum : 0.6;
@@ -2317,6 +2941,14 @@ void main() {
     }
   }
 
+  // rain or snow falling close by, lit by the sky all round it
+  if (u_fall.x + u_fall.y > 0.0) {
+    vec2 f = falling(rd, sceneT);
+    vec3 air = mix(dome, rim, 0.6) + vec3(dot(bg * T + cl.rgb, vec3(0.2126, 0.7152, 0.0722))) * 0.35;
+    col += air * 0.55 * f.x;
+    col = mix(col, air * 1.5, min(f.y, 1.0) * 0.85);
+  }
+
   // the sun's glare in the eye (or the lens): what is left of the disc after the cloud in front of it
   if (u_glare.z > 0.5) {
     vec2 d = (uv - u_glare.xy) * vec2(u_aspect, 1.0);
@@ -2326,12 +2958,13 @@ void main() {
     col += u_sunCol * vis * (0.0020 / (r2 + 0.0016) + 0.018 * exp(-r2 * 22.0));
   }
 
-  col = max(col, vec3(0.0)) * u_exposure;
+  // (white balance: sunlight as it is on an ordinary afternoon is what looks white, not sunlight in space)
+  col = max(col, vec3(0.0)) * u_exposure * u_wb;
   col = tonemap(col);
   // the look: a touch of contrast and saturation in the mid tones
   float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
-  col = mix(vec3(l), col, 1.0 + 0.16 * u_grade);
-  col = mix(col, col * col * (3.0 - 2.0 * col), 0.22 * u_grade);
+  col = mix(vec3(l), col, 1.0 + 0.10 * u_grade);
+  col = mix(col, col * col * (3.0 - 2.0 * col), 0.10 * min(u_grade, 1.0));
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
   // dither (triangular, one 8-bit step, blue noise): no banding in the long smooth gradients
   float n1 = blue(gl_FragCoord.xy, 4.0), n2 = blue(gl_FragCoord.xy + 31.0, 5.0);

@@ -7,7 +7,7 @@ export function openModal({ title, sections, initial, width, onClose }) {
   const back = h("div", { class: `modal-back${sections.length > 1 ? " sheet" : ""}`, role: "dialog", "aria-modal": "true", "aria-label": title });
   const pane = h("div", { class: "pane" });
   const nav = sections.length > 1 ? h("nav") : null;
-  const modal = h("div", { class: "modal glass-strong", style: width ? { width } : null },
+  const modal = h("div", { class: "modal panel", style: width ? { width } : null },
     h("div", { class: "mh" }, h("b", {}, title), h("button", { class: "closex", "aria-label": "Close", html: icon("x", 18), onclick: () => close() })),
     h("div", { class: "mb", style: nav ? null : { gridTemplateColumns: "1fr" } }, nav, pane));
   back.append(modal);

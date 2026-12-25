@@ -1,5 +1,8 @@
-// Color legend for the active layer, with ticks in the user's units and a live hover marker.
-import { h, esc } from "../util.js";
+// What the map is showing: its name in plain words, its colours with ticks in the user's units and a marker that
+// follows the pointer, and, a tap away, how to read it.
+import { h, onOutside } from "../util.js";
+import { icon } from "./icons.js";
+import { mapInfo } from "../know.js";
 import { cssGradient, legendPos } from "../colormaps.js";
 import { toDisplay, label, units } from "../units.js";
 import { when } from "../time.js";
@@ -42,7 +45,7 @@ const hhz = (d) => when(d);
 export class Legend {
   constructor(app) {
     this.app = app;
-    this.el = h("div", { class: "legend glass" });
+    this.el = h("section", { class: "legend panel", "aria-label": "What the map shows" });
     this.main = h("div");
     this.extra = h("div", { class: "ovl-rows" });
     this.el.append(this.main, this.extra);
@@ -64,44 +67,68 @@ export class Legend {
     const el = this.main;
     el.replaceChildren();
     this.marker = null;
-    if (!s || s.type === "sat") {
-      if (s?.type === "sat") {
-        const sp = app.catalog.satellite.find((x) => x.id === s.product);
-        el.append(h("div", { class: "lh" }, h("b", {}, sp?.name || "Satellite"), h("span", {}, "SSEC RealEarth")),
-          h("div", { class: "method", style: { marginTop: 0 } }, sp?.desc || ""));
-      }
-      return;
-    }
-    let cmapId, title, desc = "";
-    if (s.type === "radar") { cmapId = "mrms"; title = "Radar reflectivity"; desc = "NOAA MRMS merged composite."; }
-    else {
-      const p = app.catalog.products.find((x) => x.id === s.product);
-      if (!p) return;          // (a product this server doesn't have: a stale link or saved view)
-      cmapId = p.cmap; title = p.name; desc = p.desc;
-      if (p.method) desc += ` ${p.method}`;
-    }
-    const cm = app.catalog.colormaps[cmapId];
-    const kind = cm.unit;
-    this.kind = kind; this.cm = cm;
-    if (cm.mode === "category") {
+    this.explain(false);
+    if (!s) return;
+    const info = mapInfo(s, app.catalog);
+    if (!info) return;          // (a product this server doesn't have: a stale link or saved view)
+    const cmapId = s.type === "radar" ? "mrms" : s.type === "sat" ? null : app.catalog.products.find((x) => x.id === s.product)?.cmap;
+    const cm = cmapId ? app.catalog.colormaps[cmapId] : null;
+    this.kind = cm?.unit; this.cm = cm;
+    const unit = !cm ? "" : cm.mode === "category" ? "light to heavy" : label(cm.unit);
+    this.askBtn = h("button", { class: "ask", "aria-expanded": "false", onclick: () => this.explain() }, h("span", { html: icon("info", 16) }), h("span", {}, "How to read this"));
+    el.append(h("div", { class: "lg-h" }, h("b", {}, info.name), h("span", { class: "u" }, unit), this.askBtn));
+    if (cm?.mode === "category") {
       const cols = cssGradient(cm);
-      el.append(h("div", { class: "lh" }, h("b", {}, title), h("span", {}, "lighter = lighter rate")),
-        h("div", { class: "cats" }, ...cm.categories.map((c, i) => h("div", {}, h("i", { style: { background: `linear-gradient(90deg, ${c.stops[0][1]}, ${cols[i]}, ${c.stops[c.stops.length - 1][1]})` } }), c.name))));
-    } else {
+      el.append(h("div", { class: "cats" }, ...cm.categories.map((c, i) => h("div", {}, h("i", { style: { background: `linear-gradient(90deg, ${c.stops[0][1]}, ${cols[i]}, ${c.stops[c.stops.length - 1][1]})` } }), c.name))));
+    } else if (cm) {
       const bar = h("div", { class: "bar", style: { background: cssGradient(cm) } });
-      this.marker = h("i", { style: { position: "absolute", top: "-3px", width: "3px", height: "15px", borderRadius: "2px", background: "#fff", boxShadow: "0 0 0 1.5px rgba(0,0,0,.6)", display: "none", transform: "translateX(-50%)", transition: "left .08s" } });
-      const barWrap = h("div", { style: { position: "relative" } }, bar, this.marker);
-      const ticks = h("div", { class: "ticks" });
+      this.marker = h("i", { class: "mark", style: { display: "none" } });
+      const ticks = h("div", { class: "ticks num" });
       const refConv = REF[cmapId]?.[1] || ((v) => v);
       (cm.ticks || []).forEach((t) => {
         const canon = refConv(t);
         const pos = legendPos(cm, canon);
         if (pos <= 0.01 || pos >= 0.99) return;
-        ticks.append(h("span", { style: { left: `${pos * 100}%` } }, niceLabel(kind, canon, cmapId, t)));
+        ticks.append(h("span", { style: { left: `${pos * 100}%` } }, niceLabel(this.kind, canon, cmapId, t)));
       });
-      el.append(h("div", { class: "lh" }, h("b", {}, title), h("span", {}, label(kind))), barWrap, ticks);
+      el.append(h("div", { class: "barwrap" }, bar, this.marker), ticks);
     }
-    if (desc) el.append(h("div", { class: "method" }, desc));
+    this.srcEl = h("button", { class: "lg-src", title: "Where this forecast comes from", onclick: () => app.picker.toggle(true, "source") });
+    el.append(this.srcEl);
+    this.renderSource();
+  }
+
+  // which model the hour on show comes from (it changes along the best forecast's timeline)
+  renderSource() {
+    if (!this.srcEl) return;
+    const app = this.app, s = app.state.source;
+    if (s?.type === "model") {
+      const m = app.model(app.layers?.modelOf?.() || s.model), run = app.layers?.runOf?.() || s.run;
+      this.srcEl.disabled = false;
+      this.srcEl.replaceChildren(h("i", { style: { background: m?.color || "var(--accent)" } }), s.best ? "Best forecast" : "Forecast", h("span", { class: "num" }, ` · ${m?.short || ""}${run ? ` ${run.slice(8, 10)}z` : ""}`), h("span", { class: "chev", html: icon("chevron", 13) }));
+    } else {
+      this.srcEl.disabled = true;
+      this.srcEl.replaceChildren(h("i", { class: "livedot" }), s?.type === "radar" ? "Measured by radar, minutes ago" : "Seen by satellite");
+    }
+  }
+
+  // how to read the map, in a card over the legend
+  explain(force) {
+    const open = force ?? !this.tipEl;
+    this._off?.(); this._off = null;
+    this.tipEl?.remove(); this.tipEl = null;
+    this.askBtn?.setAttribute("aria-expanded", String(open));
+    if (!open) return;
+    const app = this.app, s = app.state.source, info = mapInfo(s, app.catalog);
+    const p = s.type === "model" ? app.catalog.products.find((x) => x.id === s.product) : null;
+    this.tipEl = h("div", { class: "howto panel", role: "dialog", "aria-label": `About ${info.name}` },
+      h("div", { class: "ht-h" }, h("b", {}, info.name), info.pro && info.pro !== info.name ? h("small", {}, `Forecasters call it ${info.pro.toLowerCase().replace("cape", "CAPE").replace("mrms", "MRMS")}`) : null,
+        h("button", { class: "closex", "aria-label": "Close", html: icon("x", 16), onclick: () => this.explain(false) })),
+      h("p", {}, info.read), info.use ? h("p", {}, h("b", {}, "Good for: "), info.use) : null,
+      p?.method ? h("p", { class: "note" }, p.method) : null,
+      info.learn ? h("button", { class: "btn sm", onclick: () => { this.explain(false); app.learn.open(info.learn); } }, h("span", { html: icon("book", 15) }), "Learn more") : null);
+    this.el.append(this.tipEl);
+    this._off = onOutside(this.tipEl, () => this.explain(false), [this.askBtn]);
   }
 
   // Rows for the observation overlays (lightning, fronts) under the main legend.
@@ -112,7 +139,7 @@ export class Legend {
       let status;
       if (!lightning.available) status = h("span", { class: "ovl-note" }, "Turned off on this server");
       else if (lightning.warming) status = h("span", { class: "ovl-note" }, "Connecting to GOES…");
-      else if (lightning.mode === "off") status = h("button", { class: "ovl-note ovl-link", title: "Lightning is live data; jump the timeline to now", onclick: () => this.app.jumpToNow() }, "Jump to now");
+      else if (lightning.mode === "off") status = h("button", { class: "ovl-note ovl-link", title: "Lightning is live: it shows when the map is at the present hour", onclick: () => this.app.jumpToNow() }, "Jump to now");
       else status = h("span", { class: "ovl-count num" }, `${lightning.count.toLocaleString()} in view`);
       rows.push(h("div", { class: "ovl" },
         h("span", { class: `ovl-ic bolt${lightning.mode === "live" && !lightning.warming ? " live" : ""}`, html: BOLT, title: lightning.mode === "live" ? "Live" : "" }),
