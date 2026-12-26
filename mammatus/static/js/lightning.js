@@ -225,7 +225,7 @@ export class Lightning extends EventTarget {
     this.emit("status", this.info());
   }
 
-  // Nearest strike within the visible window: {km, age} or null.
+  // Nearest strike within the visible window: {km, age, lon, lat} or null.
   nearest(lon, lat, maxKm = 80) {
     if (!this.enabled || this.mode === "off" || !this.n) return null;
     if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null;
@@ -240,7 +240,7 @@ export class Lightning extends EventTarget {
       const d2 = dx * dx + dy * dy;
       if (d2 < best) { best = d2; bi = i; }
     }
-    return bi < 0 ? { km: null, window: this.window } : { km: Math.sqrt(best), age: end - this.times[bi], window: this.window };
+    return bi < 0 ? { km: null, window: this.window } : { km: Math.sqrt(best), age: end - this.times[bi], window: this.window, lon: this.data[bi * STRIDE], lat: this.data[bi * STRIDE + 1] };
   }
 
   // ------------------------------------------------------------------ replays

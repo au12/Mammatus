@@ -38,7 +38,9 @@ const thunderUrl = "/assets/" + path.basename(Object.keys(tw.metafile.outputs).f
 const a = await esbuild.build({ ...common, entryPoints: [path.join(src, "js/main.js")], outdir: path.join(out, "assets"),
   entryNames: "app-[hash]", chunkNames: "chunk-[hash]", splitting: true, format: "esm", metafile: true,
   define: { __WORKER_URL__: JSON.stringify(workerUrl), __THUNDER_WORKER_URL__: JSON.stringify(thunderUrl) } });
-const appFile = Object.entries(a.metafile.outputs).find(([, o]) => o.entryPoint)?.[0];
+// (the parts loaded on demand are entry points of their own in esbuild's list: the app is the one made from main.js)
+const appFile = Object.entries(a.metafile.outputs).find(([, o]) => o.entryPoint?.endsWith("js/main.js"))?.[0];
+if (!appFile || !path.basename(appFile).startsWith("app-")) throw new Error(`the page would start with ${appFile}, not with the app`);
 
 // 3. css
 const c = await esbuild.build({ ...common, entryPoints: [path.join(src, "css/app.css")], outdir: path.join(out, "assets"),

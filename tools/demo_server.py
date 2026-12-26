@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import gzip
 import io
+import json
 import math
 import os
 import sys
@@ -579,7 +580,7 @@ def patch() -> None:
         scene = scene_for(lat, lon)
         valid = F.parse_run(run) + timedelta(hours=fhr)
         drift = drift_at(valid.timestamp())
-        model = REGISTRY[model_id]
+        model = REGISTRY["gfs" if model_id == "gfs05" else model_id]
         header = {"model": model_id, "source": model.short, "attribution": model.attribution, "run": run, "fhr": fhr,
                   "valid": valid.strftime("%Y-%m-%dT%H:%M:%SZ"), "estimated": False, "detail": detail,
                   "lat": round(lat, 3), "lon": round(lon, 3), "demo": scene}
@@ -618,10 +619,104 @@ def patch() -> None:
         await asyncio.sleep(0.4)
         return await loop.run_in_executor(None, TR.synth_patch, lat, lon, size)
 
+    async def land_cover(self, lat, lon):
+        return await asyncio.get_running_loop().run_in_executor(None, LC.synth_patch, lat, lon, TR.synth_elevation)
+
     if os.environ.get("MAMMATUS_DEMO_TERRAIN") != "real":
+        from mammatus.data import landcover as LC
         TR.TerrainService.patch = terrain_patch
         TR.TerrainService.enabled = True
+        LC.LandCoverService.patch = land_cover
 
+    # ---- trips: the real list of viewpoints, under the made-up skies they stand under here
+    from mammatus.data import astro as AS, aurora as AU, orbits as OR, planet as PL, trips as TP
+
+    kinds_of: dict = {}
+
+    def kinds_at(lat, lon):
+        """The clouds of the scene over a place (as the frame sent for it would name them)."""
+        scene = scene_for(lat, lon)
+        if scene not in kinds_of:
+            head = SK.unpack(SK.pack(sky_box(scene, drift_at(time.time()), lat, None, 250.0), {}))[0]
+            kinds_of[scene] = {ly["genus"]: ly for ly in head["layers"]} | ({"Cb": head["cells"][0]} if head["cells"] else {})
+        return scene, kinds_of[scene]
+
+    def newest(self):
+        r = self.runs.runs("gfs")[0]
+        at = time.time()
+        fhr = int((at - F.parse_run(r.run).timestamp()) // 10800) * 3
+        return r.run, max(3, fhr), at
+
+    async def planet_find(self, kind, t=None):
+        run, _, at = newest(self)
+        spots = []
+        for p in json.loads((ROOT / "mammatus/data/places.json").read_text(encoding="utf-8")):
+            _, have = kinds_at(p["lat"], p["lon"])
+            ly = have.get("Cb" if kind == "mammatus" else kind)
+            if ly:
+                spots.append({"lat": p["lat"], "lon": p["lon"], "genus": "Cb" if kind == "mammatus" else kind, "base": ly.get("base", 900), "top": ly.get("top", 11000), "cover": ly.get("cover", 1.0),
+                              "sunEl": round(float(AS.sun(at, p["lat"], p["lon"])[1]), 1), **({"face": p["face"], "km": 24.0} if kind in ("Cb", "mammatus") else {})})
+        day = [q for q in spots if q["sunEl"] > 2]
+        return {"where": "day" if day else "night" if spots else "none", "spots": (day or spots)[:12], "run": run, "at": int(at)}
+
+    async def planet_ahead(self, kind, t=None):
+        return None
+
+    async def planet_census(self, t=None):
+        from types import SimpleNamespace
+        run, fhr, at = newest(self)
+        a = SimpleNamespace(run=run, fhr=fhr)
+        return SimpleNamespace(main=a, a=a, b=a, mix=0.0, at=int(at), sea=[(0.6, la, lo, "towers", float(AS.sun(at, la, lo)[1])) for la, lo in ((46.0, -38.0), (-32.0, -20.0), (14.0, -140.0), (-40.0, 85.0), (35.0, 165.0))])
+
+    async def trip_rate(self, t):
+        out, what = [], {"storm": "storm", "towers": "towers", "fair": "puffs", "cirro": "tails", "decks": "puffs", "fog": "over", "snow": "snow"}
+        for i, p in enumerate(self.places):
+            el = float(AS.sun(t, p["lat"], p["lon"])[1])
+            w = what.get(scene_for(p["lat"], p["lon"]))
+            low = -4 <= el <= 10
+            out.append({"i": i, "score": 0.0 if w is None else 0.45 * 0.7 + 0.35 * (1.0 if low else 0.8 if el < -13 else 0.5) + 0.2 * p["score"], "el": el,
+                        "what": "stars" if el < -13 else w or "puffs", "face": p["face"], "alt": 0.0, "lights": 0})
+        return out
+
+    async def trip_checked(self, trip, census, t):
+        trip |= {"run": census.a.run, "at": int(t), "sunEl": round(float(AS.sun(t, trip["lat"], trip["lon"])[1]), 1)}
+        named = [ly for g, ly in kinds_at(trip["lat"], trip["lon"])[1].items() if g in TP.CLOUDS.get(trip["what"], ())]
+        if named:
+            trip["cloud"] = max(named, key=lambda ly: ly["cover"])["genus"]
+        return True
+
+    PL.PlanetService.find, PL.PlanetService.ahead, PL.PlanetService.census = planet_find, planet_ahead, planet_census
+    PL.PlanetService.wake = lambda self: None
+    TP.TripService.rate, TP.TripService._checked = trip_rate, trip_checked
+
+    # ---- the northern lights: a ring round each magnetic pole, on a good night for them
+    async def aurora_load(self, what, url, parse, fresh):
+        now = time.time()
+        if what == "grid":
+            la, lo = np.meshgrid(np.arange(-90, 91), np.arange(360), indexing="ij")
+            ml = np.abs(AU.magnetic_latitude(la, lo))
+            self._grid = ((55 * np.exp(-((ml - 65.5) / 3.6) ** 2) * (1 + 0.3 * np.sin(np.radians(lo * 3)))).astype(np.uint8), now // 300 * 300, now // 300 * 300 + 1800, now)
+            return self._grid
+        self._kp = ([{"t": now // 10800 * 10800 + 10800 * k, "kp": 5.0 + math.sin(k / 3), "kind": "predicted"} for k in range(24)], now)
+        return self._kp
+
+    AU.AuroraService._load = aurora_load
+
+    # ---- the station and two others, on orbits like their own
+    async def orbits_get(self):
+        t = time.time() // 86400 * 86400
+        sat = lambda name, num, m0, i, node, m: {"name": name, "id": num, "year": 1998, "t": t, "n": 15.4984, "e": 0.0006, "i": i, "node": node, "peri": 80.0, "m": m, "b": 0.0002, "m0": m0, "named": num in OR.NAMED}  # noqa: E731
+        return {"at": int(t), "sats": [sat("Space station", 25544, -1.8, 51.63, 118.0, 200.0), sat("Hubble", 20580, 1.9, 28.47, 40.0, 20.0), sat("SL-16 R/B", 22285, 2.8, 71.0, 200.0, 90.0)]}
+
+    OR.OrbitService.get = orbits_get
+
+    # ---- the way to the sunset is clear, and there is something to paint on
+    async def cloud_layers(self, spots):
+        t0 = int(time.time() // 3600 * 3600) - 3600
+        ts = [t0 + 3600 * k for k in range(60)]
+        return [{"time": ts, "low": [4.0] * 60, "mid": [10.0] * 60, "high": [55.0 if k == 0 else 20.0] * 60, "cloud": [10.0] * 60, "rain": [0.0] * 60} for k in range(len(spots))], "America/New_York"
+
+    OM.OpenMeteo.cloud_layers = cloud_layers
     OM.OpenMeteo.meteogram = om_meteogram
     OM.OpenMeteo.sounding = om_sounding
     OM.OpenMeteo.elevation = om_elevation

@@ -2,7 +2,7 @@
 // day strip. Several models' hourly numbers for a place come from /api/point/meteogram; here they become one
 // best guess (the middle value of the models that reach that hour) with a measure of how much they agree.
 import { get } from "./api.js";
-import { dayKey, clock, weekday, localHour } from "./time.js";
+import { dayKey, clock, weekday, localHour, learnZone } from "./time.js";
 
 const cache = new Map();          // key -> { at, promise }
 const KEEP = 20 * 60000;
@@ -24,13 +24,14 @@ export function meteogramFor(p, signal) {
 
 export async function forecastFor(app, p, signal) {
   const raw = await meteogramFor(p, signal);
+  learnZone(p, raw.tz);
   return digest(raw);
 }
 
 const done = new WeakMap();
 export function digest(raw) {
   // (days that are over drop off the list: worked out again when the date changes)
-  const today = dayKey(new Date());
+  const tz = raw.tz || undefined, today = dayKey(new Date(), tz);
   if (done.has(raw) && done.get(raw).today === today) return done.get(raw);
   const T = raw.time, ids = Object.keys(raw.models || {}).filter((id) => raw.models[id]?.temperature_2m?.some((x) => x != null));
   const col = (name) => T.map((_, i) => ids.map((id) => raw.models[id][name]?.[i]));
@@ -47,7 +48,9 @@ export function digest(raw) {
     code: codes.map((c, i) => codeOf(c, median(raw.models && col("cloud_cover")[i]))),
     spread: temps.map((v) => { const a = v.filter((x) => x != null); return a.length > 1 ? Math.max(...a) - Math.min(...a) : null; }), n: temps.map((v) => v.filter((x) => x != null).length),
   };
-  const out = { ids, hourly, today, days: days(hourly, raw, ids) };
+  // (never a sun over an hour that will probably be wet)
+  hourly.code = hourly.code.map((c, i) => (c != null && c < 45 && (hourly.chance[i] ?? 0) >= 60 ? (hourly.snow[i] || 0) > (hourly.rain[i] || 0) * 0.4 && (hourly.temp[i] ?? 9) < 2.5 ? 73 : 61 : c));
+  const out = { ids, hourly, today, tz, days: days(hourly, raw, ids) };
   done.set(raw, out);
   return out;
 }
@@ -67,10 +70,11 @@ function codeOf(codes, cloud) {
 
 function days(H, raw, ids) {
   const groups = new Map();
-  H.time.forEach((t, i) => { const k = dayKey(new Date(t * 1000)); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(i); });
+  const tz = raw.tz || undefined;
+  H.time.forEach((t, i) => { const k = dayKey(new Date(t * 1000), tz); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(i); });
   const out = [], now = Date.now() / 1000;
   for (const [key, idx] of groups) {
-    if (H.time[idx[idx.length - 1]] < now - 1800 && key !== dayKey(new Date())) continue;
+    if (H.time[idx[idx.length - 1]] < now - 1800 && key !== dayKey(new Date(), tz)) continue;
     if (idx.length < 12 && out.length) continue;
     const at = (a) => idx.map((i) => a[i]).filter((x) => x != null);
     const temps = at(H.temp);
@@ -83,13 +87,15 @@ function days(H, raw, ids) {
     // how sure: models close together on the high and agreed on rain or no rain
     const sure = highs.length < 2 ? null : (spread < 2.5 && (wetShare < 0.2 || wetShare > 0.8)) ? 3 : spread < 5 && (wetShare < 0.34 || wetShare > 0.66) ? 2 : 1;
     const rain = at(H.rain).reduce((a, b) => a + b, 0), snow = at(H.snow).reduce((a, b) => a + b, 0);
-    // (each model wet at a different hour: no hour looks rainy, the day still is)
+    // (Each model wet at a different hour: no hour looks rainy, the day still is.
+    // Six chances in ten or more, and it never wears a sun either.)
     let code = dayCode(idx.map((i) => H.code[i]), idx, H);
-    if (code < 45 && wetShare >= 0.6 && rain >= 0.8) code = snow > rain * 0.4 ? 73 : 61;
+    const chance = Math.max(0, ...at(H.chance)) && Math.round(Math.min(95, 5 + 90 * wetShare) / 5) * 5;
+    if (code < 45 && ((wetShare >= 0.6 && rain >= 0.8) || chance >= 60)) code = snow > rain * 0.4 ? 73 : 61;
     out.push({
       key, t: H.time[idx[Math.floor(idx.length / 2)]], from: idx[0], to: idx[idx.length - 1],
       hi: Math.max(...temps), lo: Math.min(...temps), rain, snow,
-      chance: Math.max(0, ...at(H.chance)) && Math.round(Math.min(95, 5 + 90 * wetShare) / 5) * 5, gust: Math.max(0, ...at(H.gust)), wind: Math.max(0, ...at(H.wind)),
+      chance, gust: Math.max(0, ...at(H.gust)), wind: Math.max(0, ...at(H.wind)),
       code, spread, sure, highs: highs.length ? [Math.min(...highs), Math.max(...highs)] : null, sums: sums.length ? [Math.min(...sums), Math.max(...sums)] : null, n: highs.length,
     });
   }
@@ -115,20 +121,20 @@ export const codeWords = (c, night = false) => (c === 0 ? (night ? "Clear" : "Su
 export const nowIndex = (H, now = Date.now() / 1000) => { let i = 0, bd = Infinity; H.time.forEach((t, k) => { const d = Math.abs(t - now); if (d < bd) { bd = d; i = k; } }); return i; };
 const wetAt = (H, k) => (H.chance[k] ?? 0) >= 45 && (H.rain[k] ?? 0) >= 0.08;
 const kindAt = (H, k) => { const c = H.code[k]; return c >= 71 && c <= 77 ? "Snow" : c === 66 ? "Freezing rain" : c === 95 ? "Thunderstorms" : "Rain"; };
-const roughly = (t, now) => { const d = new Date(t * 1000), h = localHour(d), far = t - now > 20 * 3600; const day = weekday(d), part = h < 5 ? `early ${day}` : h < 11 ? `${day} morning` : h < 14 ? `${day} midday` : h < 18 ? `${day} afternoon` : h < 22 ? `${day} evening` : `late ${day}`; return far ? part : `about ${clock(d).replace(":00", "")}`; };
+const roughly = (t, now, tz) => { const d = new Date(t * 1000), h = localHour(d, tz), far = t - now > 20 * 3600; const day = weekday(d, tz), part = h < 5 ? `early ${day}` : h < 11 ? `${day} morning` : h < 14 ? `${day} midday` : h < 18 ? `${day} afternoon` : h < 22 ? `${day} evening` : `late ${day}`; return far ? part : `about ${clock(d, tz).replace(":00", "")}`; };
 // what falls next, or how long it stays dry: the one thing most people want to know
 export function nextRain(f, now = Date.now() / 1000) {
-  const H = f.hourly, i = nowIndex(H, now), n = H.time.length;
+  const H = f.hourly, i = nowIndex(H, now), n = H.time.length, tz = f.tz;
   if (wetAt(H, i)) {
-    for (let k = i + 1; k < Math.min(n - 1, i + 60); k++) if (!wetAt(H, k) && !wetAt(H, k + 1)) return { wet: true, text: `${kindAt(H, i)} until ${roughly(H.time[k], now)}` };
+    for (let k = i + 1; k < Math.min(n - 1, i + 60); k++) if (!wetAt(H, k) && !wetAt(H, k + 1)) return { wet: true, text: `${kindAt(H, i)} until ${roughly(H.time[k], now, tz)}` };
     return { wet: true, text: `${kindAt(H, i)} for the next couple of days` };
   }
   // the first wet hour, and the first day most models make wet (each perhaps at another hour, so that no hour stands out)
   let k = i + 1;
   while (k < n && !wetAt(H, k)) k++;
   const d = f.days?.find((x) => x.to > i && x.chance >= 50 && x.rain >= 0.5), from = d ? Math.max(d.from, i + 1) : n;
-  if (k - i < 96 && k < from + 24) return { wet: false, soon: k - i <= 6, text: `${kindAt(H, k)} likely from ${roughly(H.time[k], now)}` };
-  if (from - i < 96) return { wet: false, text: `${d.code >= 71 && d.code <= 77 ? "Snow" : "Rain"} likely ${d.key === dayKey(new Date(now * 1000)) ? "later today" : `on ${weekday(new Date(d.t * 1000))}`}` };
+  if (k - i < 96 && k < from + 24) return { wet: false, soon: k - i <= 6, text: `${kindAt(H, k)} likely from ${roughly(H.time[k], now, tz)}` };
+  if (from - i < 96) return { wet: false, text: `${d.code >= 71 && d.code <= 77 ? "Snow" : "Rain"} likely ${d.key === dayKey(new Date(now * 1000), tz) ? "later today" : `on ${weekday(new Date(d.t * 1000), tz)}`}` };
   const days = Math.min(7, Math.floor((Math.min(k, from) - i) / 24));
   return { wet: false, dry: true, text: days > 1 ? `Dry for the next ${days} days` : "No rain in sight" };
 }

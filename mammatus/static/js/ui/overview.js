@@ -4,7 +4,7 @@
 import { h } from "../util.js";
 import { icon } from "./icons.js";
 import { fmt, toDisplay } from "../units.js";
-import { clock, weekday, dayLabel, solarElevation, dayKey } from "../time.js";
+import { clock, weekday, dayLabel, solarElevation, dayKey, zoneGap } from "../time.js";
 import { nextRain, nowIndex, codeWords } from "../forecast.js";
 import { inWords, sky as skyWord } from "../know.js";
 import { wxArt } from "../art.js";
@@ -37,7 +37,8 @@ export class Overview {
     return h("section", { class: `ov-now live ${night ? "night" : H.code[i] >= 3 ? "dull" : "day"}` },
       h("span", { class: "ic", html: wxArt(H.code[i], night, 92) }),
       h("div", { class: "tx" }, h("b", { class: "num" }, deg(H.temp[i])), h("span", {}, codeWords(H.code[i], night)), h("small", { class: "num" }, [feels, d ? `High ${deg(d.hi)}, low ${deg(d.lo)}` : null].filter(Boolean).join(" · "))),
-      h("p", { class: "nx" }, h("span", { html: icon(n.dry ? "sun" : "drop", 17) }), n.text));
+      h("p", { class: "nx" }, h("span", { html: icon(n.dry ? "sun" : "drop", 17) }), n.text, zoneGap(new Date(), f.tz) ? h("span", { class: "there num" }, `${clock(new Date(), f.tz)} there`) : null),
+      h("button", { class: "btn sky", title: "Stand here and look up", onclick: () => this.app.openSky(p), onpointerenter: () => this.app.sky?.prewarm(p) }, h("span", { html: icon("sky", 17) }), "See this sky"));
   }
 
   // the next 48 hours: a line for the temperature, the chance of rain under it
@@ -48,17 +49,17 @@ export class Overview {
     const pts = T.map((t, k) => [k * W + W / 2, y(t)]);
     let path = `M${pts[0][0]} ${pts[0][1].toFixed(1)}`;
     for (let k = 1; k < n; k++) { const [x0, y0] = pts[k - 1], [x1, y1] = pts[k], m = (x0 + x1) / 2; path += `C${m} ${y0.toFixed(1)} ${m} ${y1.toFixed(1)} ${x1} ${y1.toFixed(1)}`; }
-    let prev = dayKey(new Date(H.time[i0] * 1000));
+    let prev = dayKey(new Date(H.time[i0] * 1000), f.tz);
     const cols = idx.map((i, k) => {
-      const d = new Date(H.time[i] * 1000), night = solarElevation(d, p.lat, p.lon) < -1, ch = H.chance[i] || 0, mm = H.rain[i] || 0, key = dayKey(d), nd = key !== prev;
+      const d = new Date(H.time[i] * 1000), night = solarElevation(d, p.lat, p.lon) < -1, ch = H.chance[i] || 0, mm = H.rain[i] || 0, key = dayKey(d, f.tz), nd = key !== prev;
       prev = key;
-      return h("div", { class: `hr${nd ? " nd" : ""}`, title: `${codeWords(H.code[i], night)}, wind ${fmt("wind", H.wind[i])}` },
-        h("small", { class: "num" }, k === 0 ? "Now" : nd ? weekday(d) : clock(d).replace(":00", "").toLowerCase()), h("span", { class: "ic", html: wxArt(H.code[i], night, 28) }),
+      return h("button", { class: `hr${nd ? " nd" : ""}`, title: `${codeWords(H.code[i], night)}, wind ${fmt("wind", H.wind[i])}. Tap to stand under it.`, onclick: () => this.app.openSky(p, { at: k ? H.time[i] : null }) },
+        h("small", { class: "num" }, k === 0 ? "Now" : nd ? weekday(d, f.tz) : clock(d, f.tz).replace(":00", "").toLowerCase()), h("span", { class: "ic", html: wxArt(H.code[i], night, 28) }),
         h("b", { class: "num", style: { top: `${y(T[k])}px` } }, `${Math.round(toDisplay("temp", K(T[k])))}°`),
         h("span", { class: `ch num${ch >= 20 ? " on" : ""}` }, h("i", { style: { height: `${Math.max(2, Math.min(26, 4 + 14 * Math.log10(1 + mm * 4)))}px`, opacity: ch >= 20 ? 1 : 0.25 } }), ch >= 20 ? `${Math.round(ch / 5) * 5}%` : ""));
     });
     const strip = h("div", { class: "ov-hours", tabindex: "0", "aria-label": "Hour by hour" }, h("div", { class: "in", style: { width: `${n * W}px` } }, h("div", { class: "ln", html: `<svg width="${n * W}" height="44"><path d="${path}" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round"/></svg>` }), ...cols));
-    return h("section", { class: "ov-sec" }, h("h4", {}, "Next two days"), strip);
+    return h("section", { class: "ov-sec" }, h("h4", {}, "Next two days", h("small", { class: "hint" }, "Tap an hour to stand under its sky")), strip);
   }
 
   week() {
@@ -67,7 +68,7 @@ export class Overview {
     D.forEach((d, k) => {
       const pos = (t) => (hi > lo ? (t - lo) / (hi - lo) * 100 : 0), open = this.openDay === d.key, date = new Date(d.t * 1000);
       list.append(h("button", { class: `dayrow${open ? " open" : ""}`, "aria-expanded": String(open), onclick: () => { this.openDay = open ? null : d.key; const old = list.parentNode; old.replaceWith(this.week()); } },
-        h("b", {}, k === 0 ? "Today" : weekday(date)), h("span", { class: "ic", html: wxArt(d.code, false, 30) }),
+        h("b", {}, k === 0 ? "Today" : weekday(date, f.tz)), h("span", { class: "ic", html: wxArt(d.code, false, 30) }),
         h("span", { class: `ch num${d.chance >= 20 ? " on" : ""}` }, d.chance >= 15 ? `${d.chance}%` : ""),
         h("span", { class: "lo num" }, `${Math.round(toDisplay("temp", K(d.lo)))}°`),
         h("span", { class: "rg" }, h("i", { style: { left: `${pos(d.lo)}%`, right: `${100 - pos(d.hi)}%`, background: `linear-gradient(90deg, ${tint(d.lo)}, ${tint(d.hi)})` } })),
@@ -79,11 +80,11 @@ export class Overview {
   }
 
   day(d, k) {
-    const { p } = this, date = new Date(d.t * 1000), noon = d.t, rise = A.sunCrossing(noon - 14 * 3600, p.lat, p.lon, -0.27, true), set = A.sunCrossing(noon - 4 * 3600, p.lat, p.lon, -0.27, false);
-    const name = k === 0 ? "Today" : dayLabel(date);
+    const { p, f: { tz } } = this, date = new Date(d.t * 1000), noon = d.t, rise = A.sunCrossing(noon - 14 * 3600, p.lat, p.lon, -0.27, true), set = A.sunCrossing(noon - 4 * 3600, p.lat, p.lon, -0.27, false);
+    const name = k === 0 ? "Today" : dayLabel(date, tz);
     const wet = d.snow > 0.5 ? `about ${fmt("snow", d.snow * 10)} of snow` : d.rain > 0.3 ? `about ${fmt("precip", d.rain)} of rain` : null;
     const s = `${name}: ${codeWords(d.code).toLowerCase()}, high ${deg(d.hi)}.${wet ? ` Expect ${wet}.` : d.chance >= 20 ? " A shower is possible." : " No rain expected."}${d.gust > 17 ? ` Gusts to ${fmt("wind", d.gust)}.` : ""}`;
-    const facts = [["Wind", `up to ${fmt("wind", d.wind)}, gusts ${fmt("wind", d.gust)}`], rise && set ? ["Sun", `${clock(new Date(rise * 1000))} to ${clock(new Date(set * 1000))}`] : null];
+    const facts = [["Wind", `up to ${fmt("wind", d.wind)}, gusts ${fmt("wind", d.gust)}`], rise && set ? ["Sun", `${clock(new Date(rise * 1000), tz)} to ${clock(new Date(set * 1000), tz)}`] : null];
     const sure = d.sure && SURE[d.sure];
     const span = d.highs && d.n > 1 ? (Math.round(toDisplay("temp", K(d.highs[1]))) - Math.round(toDisplay("temp", K(d.highs[0])))) : 0;
     return h("div", { class: "dayx" }, h("p", {}, s), h("dl", {}, ...facts.filter(Boolean).flatMap(([a, b]) => [h("dt", {}, a), h("dd", { class: "num" }, b)])),
@@ -105,7 +106,7 @@ export class Overview {
     if (set && rise) {
       const up = set < rise, el = A.sun(new Date(), p.lat, p.lon).el;
       out.push(h("button", { class: "tile go", onclick: () => app.openSky(p, up ? { at: set, moment: "set" } : { at: rise, moment: "rise" }) }, h("small", {}, up ? "Sunset" : "Sunrise"),
-        h("div", { class: "a", html: `<svg viewBox="0 0 48 48"><path d="M3 34a21 21 0 0 1 42 0" fill="none" stroke="var(--line-2)" stroke-width="2" stroke-dasharray="3 4"/><path d="M0 34h48" stroke="var(--text-3)" stroke-width="2"/><circle cx="${up ? 38 : 9}" cy="${el > 0 ? 24 : 34}" r="6" fill="#ffb84a"/></svg>` }), h("b", { class: "num" }, clock(new Date((up ? set : rise) * 1000))), h("span", { class: "lk" }, "See it in the Sky view")));
+        h("div", { class: "a", html: `<svg viewBox="0 0 48 48"><path d="M3 34a21 21 0 0 1 42 0" fill="none" stroke="var(--line-2)" stroke-width="2" stroke-dasharray="3 4"/><path d="M0 34h48" stroke="var(--text-3)" stroke-width="2"/><circle cx="${up ? 38 : 9}" cy="${el > 0 ? 24 : 34}" r="6" fill="#ffb84a"/></svg>` }), h("b", { class: "num" }, clock(new Date((up ? set : rise) * 1000), f.tz)), h("span", { class: "lk" }, "See it in the Sky")));
     }
     return h("section", { class: "ov-sec" }, h("h4", {}, "Right now, in detail"), h("div", { class: "tiles" }, ...out));
   }

@@ -21,7 +21,6 @@ export class Timeline {
     this.subEl = h("span", { class: "sub" });
     this.speedBtn = h("button", { class: "chip speed", title: "Playback speed" });
     this.liveBtn = h("button", { class: "chip keep", title: "Jump to now" }, "Now");
-    this.proEl = h("span", { class: "pro num" });
     this.track = h("div", { class: "track", role: "slider", tabindex: "0", "aria-label": "Forecast time" });
     this.rail = h("div", { class: "groove" }, h("div", { class: "loaded" }));
     this.thumb = h("div", { class: "thumb" });
@@ -29,7 +28,7 @@ export class Timeline {
     this.deco = h("div");
     this.track.append(this.deco, this.rail, this.nowEl, this.thumb);
     this.el.append(this.play, h("div", { class: "tl-main" },
-      h("div", { class: "tl-head" }, this.whenEl, this.subEl, h("div", { class: "right" }, this.proEl, this.speedBtn, this.liveBtn)), this.track));
+      h("div", { class: "tl-head" }, this.whenEl, this.subEl, h("div", { class: "right" }, this.liveBtn, this.speedBtn)), this.track));
     document.getElementById("ui").append(this.el);
 
     this.speeds = [["0.5×", 900], ["1×", 520], ["2×", 280], ["4×", 150]];
@@ -69,6 +68,7 @@ export class Timeline {
 
   setSteps(steps) {
     this.steps = steps;
+    this.el.classList.toggle("single", steps.length === 1);          // (one picture has no hours to run through)
     this.deco.replaceChildren();
     if (!steps.length) { this.whenEl.textContent = "No data yet"; this.subEl.textContent = ""; return; }
     const t0 = steps[0].time.getTime(), t1 = steps[steps.length - 1].time.getTime();
@@ -146,10 +146,9 @@ export class Timeline {
     const t = step.time, src = this.app.state.source;
     this.thumb.style.left = `${this.pos(t) * 100}%`;
     this.whenEl.textContent = when(t);
-    this.subEl.textContent = src?.type === "model" ? relWords(t) : src ? (i === this.steps.length - 1 ? "Latest picture" : relWords(t)) : "";
-    // for those who know their models: which one, which run, how many hours in
-    const L = this.app.layers, m = src?.type === "model" ? this.app.model(L.modelOf(step)) : null;
-    this.proEl.textContent = m ? `${m.short} ${L.runOf(step).slice(8, 10)}z +${step.fhr} h` : "";
+    this.subEl.textContent = src?.type === "model" ? relWords(t) : src ? src.type === "aurora" ? "and the next half hour" : i === this.steps.length - 1 ? "Latest picture" : relWords(t) : "";
+    // (the way back to now, when it isn't)
+    this.liveBtn.hidden = src?.type === "model" ? Math.abs(t - Date.now()) < 31 * 60000 : i === this.steps.length - 1;
     this.track.setAttribute("aria-valuenow", String(i));
     this.track.setAttribute("aria-valuetext", when(t));
   }

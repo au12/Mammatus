@@ -54,6 +54,7 @@ export class TileLayer {
     this.failed = new Map();     // key -> retry-after (ms)
     this.queue = [];
     this.wanted = new Set();
+    this.kept = new Set();       // keys fetched whatever the view does (climb)
     this.planId = 0;
     this._planCam = -1;
     this._planAt = 0;
@@ -122,6 +123,7 @@ export class TileLayer {
     this.failed.clear();
     this.queue = [];
     this.wanted = new Set();
+    this.kept.clear();
     clearTimeout(this._planTimer);
     this._planTimer = 0;
   }
@@ -237,12 +239,13 @@ export class TileLayer {
       if (t) this.slotUsed[t.slot] = id;
     }
     // stop fetching what the view has left
-    for (const [k, c] of this.inflight) if (!this.wanted.has(k)) { c.abort(); this.inflight.delete(k); }
+    for (const [k, c] of this.inflight) if (!this.wanted.has(k) && !this.kept.has(k)) { c.abort(); this.inflight.delete(k); }
     const now = performance.now();
     this.queue = [...want.entries()]
       .filter(([k]) => !this.tiles.has(k) && !this.inflight.has(k) && !this._blocked(k, now))
       .sort((a, b) => a[1] - b[1])
       .map(([k]) => k);
+    for (const k of this.kept) if (!want.has(k) && !this.tiles.has(k) && !this.inflight.has(k) && !this._blocked(k, now)) this.queue.push(k);
     this._pump();
 
     function add(m, z, x, y, pri) {
@@ -250,6 +253,28 @@ export class TileLayer {
       const cur = m.get(kk);
       if (cur === undefined || pri < cur) m.set(kk, pri);
     }
+  }
+
+  // All that shows on the way out from a place, or down to it: nine tiles round it at every level, each lot twice as
+  // far across as the next, so there is no edge to see between them. `warm`: only into the browser's cache, for later,
+  // from the layer the Sky's trips use.
+  climb(lat, lon, { from = 10, warm = false } = {}) {
+    const src = warm ? BASEMAPS.s2 : this.source, keys = [];
+    if (!src || Math.abs(lat) >= MAX_LAT) return;
+    const mx = lon / 360 + 0.5, my = 0.5 - mercY(lat * DEG) / (2 * Math.PI);
+    for (const z of [6, 7, 5, 8, 4, 9, 3, 10, 2]) {
+      const n = 2 ** z, x = Math.floor(mx * n), y = Math.floor(my * n);
+      if (z <= from) for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) if (y + j >= 0 && y + j < n) keys.push(key(z, (((x + i) % n) + n) % n, y + j));
+    }
+    if (warm) {
+      const next = async () => { while (keys.length) { const [z, x, y] = keys.shift().split("/").map(Number); await fetch(src.url(z, x, y), { mode: "cors", credentials: "omit", priority: "low" }).then((r) => r.blob()).catch(() => { keys.length = 0; }); } };
+      for (let k = 0; k < 3; k++) next();
+      return;
+    }
+    this.kept = new Set(keys);
+    const now = performance.now();
+    this.queue = [...this.kept].filter((k) => !this.tiles.has(k) && !this.inflight.has(k) && !this._blocked(k, now));
+    this._pump();
   }
 
   // No imagery for this tile or any ancestor (the service said so), or it failed a moment ago.
@@ -268,7 +293,7 @@ export class TileLayer {
   _pump() {
     while (this.inflight.size < this.concurrency && this.queue.length) {
       const k = this.queue.shift();
-      if (this.tiles.has(k) || this.inflight.has(k) || !this.wanted.has(k)) continue;
+      if (this.tiles.has(k) || this.inflight.has(k) || (!this.wanted.has(k) && !this.kept.has(k))) continue;
       this._load(k);
     }
   }
@@ -341,7 +366,7 @@ export class TileLayer {
     gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, s, TILE, TILE, 1, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
     this.tiles.set(k, { z, x, y, slot: s });
     this.slotKey[s] = k;
-    this.slotUsed[s] = this.wanted.has(k) ? this.planId : this.planId - 1;
+    this.slotUsed[s] = this.wanted.has(k) || this.kept.has(k) ? this.planId : this.planId - 1;
     this._setEntry(z, x, y, s + 1);
     this.stats.loaded++;
     this.r.surfaceVersion++;

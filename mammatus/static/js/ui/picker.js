@@ -1,11 +1,11 @@
-// All maps: every map in plain words, grouped the way people look for them, with the quick ones along the top of
+// All maps: every map by its proper name with a line in plain words, grouped the way people look for them, with the quick ones along the top of
 // the screen to choose and put in order; and, on its own page, which forecast the maps come from. A popover under
 // the search field on wide screens, a bottom sheet on phones.
 import { h, $, onOutside } from "../util.js";
 import { icon } from "./icons.js";
 import { cssGradient } from "../colormaps.js";
 import { runLabel, ago, runDate } from "../time.js";
-import { MAPS, GROUPS, mapInfo } from "../know.js";
+import { MAPS, GROUPS, mapInfo, familyOf } from "../know.js";
 import { sortable } from "./sortable.js";
 
 export const QUICK = ["radar", "ptype", "t2m", "wind10", "tcc", "snow10", "sbcape", "sat:globalir"];
@@ -24,14 +24,19 @@ export const MODEL_WORDS = {
 // a map's colours as a small square
 export function swatchOf(app, key) {
   if (key.startsWith("sat:")) return satBg(key.slice(4));
+  if (key === "aurora") return "linear-gradient(135deg, #0d2433, #1f8a63 40%, #6df09a 62%, #f7a9d4)";
   const cm = app.catalog.colormaps[key === "radar" ? "mrms" : app.catalog.products.find((p) => p.id === key)?.cmap];
   if (!cm) return "#33415c";
   const g = cssGradient(cm);
   return Array.isArray(g) ? `linear-gradient(135deg, ${g.join(", ")})` : g.replace("90deg", "135deg");
 }
-export const keyOf = (s) => (!s ? null : s.type === "radar" ? "radar" : s.type === "sat" ? `sat:${s.product}` : s.product);
+export const keyOf = (s) => (!s ? null : s.type === "radar" || s.type === "aurora" ? s.type : s.type === "sat" ? `sat:${s.product}` : s.product);
 export const nameOf = (app, key) => (key.startsWith("sat:") ? mapInfo({ type: "sat", product: key.slice(4) }, app.catalog)?.name : MAPS[key]?.name || app.catalog.products.find((p) => p.id === key)?.name) || key;
-export const hasMap = (app, key) => key === "radar" || (key.startsWith("sat:") ? app.catalog.satellite.some((s) => s.id === key.slice(4)) : app.catalog.products.some((p) => p.id === key));
+// what a map's key stands for, the other way round (null: a forecast map)
+export const liveOf = (key) => (key === "radar" || key === "aurora" ? { type: key } : key.startsWith("sat:") ? { type: "sat", product: key.slice(4) } : null);
+export const hasMap = (app, key) => key === "radar" || (key === "aurora" ? !!app.catalog.colormaps.aurora && app.catalog.sky?.aurora !== false : (key.startsWith("sat:") ? app.catalog.satellite.some((s) => s.id === key.slice(4)) : app.catalog.products.some((p) => p.id === key)));
+// the ones of a map's family this server has (a map without one: itself alone)
+export const kinOf = (app, key) => (familyOf(key)?.maps.map(([k]) => k) || [key]).filter((k) => hasMap(app, k));
 export const quickMaps = (app) => (app.prefs.quickMaps || QUICK).filter((k) => hasMap(app, k));
 
 export class Picker {
@@ -78,23 +83,26 @@ export class Picker {
   renderMaps() {
     const app = this.app, cur = keyOf(app.state.source), quick = quickMaps(app);
     const q = this.filter.value.trim().toLowerCase();
-    const hit = (key) => { if (!q) return true; const i = key.startsWith("sat:") ? mapInfo({ type: "sat", product: key.slice(4) }, app.catalog) : MAPS[key]; return [nameOf(app, key), i?.pro, i?.short, i?.use].some((x) => x?.toLowerCase().includes(q)); };
+    const says = (key, ...what) => { const i = key.startsWith("sat:") ? mapInfo({ type: "sat", product: key.slice(4) }, app.catalog) : MAPS[key]; return [nameOf(app, key), ...what.flatMap((w) => i?.[w] || [])].some((x) => x.toLowerCase().includes(q)); };
+    const hit = (key) => !q || kinOf(app, key).some((k) => says(k, "also", "short", "use"));
     const item = (key) => {
       const info = key.startsWith("sat:") ? mapInfo({ type: "sat", product: key.slice(4) }, app.catalog) : MAPS[key] || mapInfo({ type: "model", product: key }, app.catalog);
-      const pinned = quick.includes(key);
-      return h("div", { class: `pk-item${key === cur ? " sel" : ""}` },
-        h("button", { class: "go", title: info?.read, "aria-pressed": String(key === cur), onclick: () => { app.showMap(key); this.toggle(false); } },
+      const kin = kinOf(app, key), on = kin.includes(cur), pinned = quick.includes(key);
+      // (of a family: the one on show, or the very one that was asked for)
+      const opens = on ? cur : (q && !says(key, "also") && kin.find((k) => says(k, "also"))) || key;
+      return h("div", { class: `pk-item${on ? " sel" : ""}` },
+        h("button", { class: "go", title: info?.read, "aria-pressed": String(on), onclick: () => { app.showMap(opens); this.toggle(false); } },
           h("i", { class: "sw", style: { background: swatchOf(app, key) } }),
           h("span", { class: "tx" }, h("b", {}, nameOf(app, key)), h("small", {}, info?.short || ""))),
         h("button", { class: `pin${pinned ? " on" : ""}`, "aria-pressed": String(pinned), "aria-label": pinned ? `Take ${nameOf(app, key)} off the quick maps` : `Add ${nameOf(app, key)} to the quick maps`, title: pinned ? "On the quick maps" : "Add to the quick maps", html: icon(pinned ? "starFill" : "star", 16), onclick: () => this.pin(key) }));
     };
     const sections = [];
-    const live = ["radar", ...app.catalog.satellite.map((s) => `sat:${s.id}`)].filter(hit);
+    const live = ["radar", "aurora", ...app.catalog.satellite.map((s) => `sat:${s.id}`)].filter((k) => hasMap(app, k) && hit(k));
     if (live.length) sections.push(h("section", { class: "pk-group" }, h("h6", {}, h("i", { class: "livedot" }), "Right now, as measured"), h("div", { class: "pk-grid" }, ...live.map(item))));
     const known = new Set();
     for (const g of GROUPS) {
-      const maps = g.maps.filter((k) => hasMap(app, k));
-      maps.forEach((k) => known.add(k));
+      const maps = g.maps.flatMap((k) => kinOf(app, k).slice(0, familyOf(k) ? 1 : undefined));
+      for (const k of g.maps) for (const m of familyOf(k)?.maps || [[k]]) known.add(m[0]);
       const show = maps.filter(hit);
       if (show.length) sections.push(h("section", { class: "pk-group" }, h("h6", {}, g.name), h("div", { class: "pk-grid" }, ...show.map(item))));
     }

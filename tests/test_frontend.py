@@ -38,7 +38,8 @@ def run(tmp_path, code: str):
 def know(tmp_path_factory):
     return run(tmp_path_factory.mktemp("know"), """
       const k = await import(`${JS}/know.js`), l = await import(`${JS}/ui/learn.js`), a = await import(`${JS}/art.js`);
-      console.log(JSON.stringify({ clouds: k.CLOUDS, maps: k.MAPS, groups: k.GROUPS, words: k.WORDS, topics: l.TOPICS, scenes: Object.keys(a.SCENES),
+      const w = await import(`${JS}/where.js`);
+      console.log(JSON.stringify({ clouds: k.CLOUDS, mammatus: k.MAMMATUS, families: k.FAMILIES.map((f) => f.maps.map((m) => m[0])), where: w.WHERE, pointed: Object.fromEntries(Object.keys(k.MAPS).map((m) => [m, w.whereOn(m)])), said: k.WORDS.map(([x]) => w.whereOfWord(x)).filter(Boolean), maps: k.MAPS, groups: k.GROUPS, words: k.WORDS, topics: l.TOPICS, scenes: Object.keys(a.SCENES),
         art: Object.fromEntries(Object.keys(k.CLOUDS).map((g) => [g, a.cloudArt(g)])), pictures: Object.fromEntries(Object.keys(a.SCENES).map((s) => [s, a.sceneArt(s)])) }));
     """)
 
@@ -49,31 +50,62 @@ def test_every_map_is_explained_in_plain_words(know):
     for key, m in know["maps"].items():
         assert m["name"] and m["short"] and len(m["read"]) > 30, key
         assert len(m["short"]) <= 48, f"{key}: {m['short']!r} is too long for a list"
-    # and each of them can be found in the list of maps, once
-    listed = [k for g in know["groups"] for k in g["maps"]]
+    # and each of them can be found in the list of maps, once: by itself, or in the choice of a near-twin's legend
+    twins = {f[0]: f[1:] for f in know["families"]}
+    listed = [k for g in know["groups"] for m in g["maps"] for k in (m, *twins.get(m, []))]
     assert len(listed) == len(set(listed)) and ids <= set(listed), ids - set(listed)
 
 
 def test_every_cloud_the_server_names_has_words_and_a_picture(know):
     assert set(sky.GENERA) == set(know["clouds"])
-    for g, c in know["clouds"].items():
-        assert c["name"] == sky.GENERA[g] and c["nick"] and c["what"] and c["day"] and c["fun"]
-        assert "undefined" not in know["art"][g] and "NaN" not in know["art"][g]
+    for g, c in {**know["clouds"], "mammatus": know["mammatus"]}.items():
+        assert c["name"] == sky.GENERA.get(g, "Mammatus") and c["like"] and c["what"] and c["day"] and c["fun"]
+        assert len(c["like"]) <= 40, f"{g}: {c['like']!r} is too long for a card"
+        assert "undefined" not in know["art"].get(g, "") and "NaN" not in know["art"].get(g, "")
         for name in (f"{g}.webp", f"{g}-s.webp"):
             f = ROOT / "mammatus/static/img/clouds" / name
             assert f.is_file() and f.read_bytes()[8:12] == b"WEBP", name
             assert f.stat().st_size < 260_000, f"{name} is heavy for a phone"
 
 
+def test_the_sky_calls_clouds_by_their_names(tmp_path):
+    """The sentence about the sky says which cloud it is, whatever there is of it, by day and by night."""
+    said = run(tmp_path, """
+      const { skyWords } = await import(`${JS}/sky/words.js`), { CLOUDS, fullName } = await import(`${JS}/know.js`);
+      const L = (genus, cover, base = 1500, precip = "none") => ({ genus, cover, base, top: base + 900, precip });
+      const out = [];
+      for (const g of Object.keys(CLOUDS)) for (const c of [0.1, 0.4, 0.7, 0.95]) for (const sun of [40, -30]) out.push([CLOUDS[g].name, skyWords({ layers: [L(g, c)] }, sun)]);
+      out.push(["Cirrostratus", skyWords({ layers: [L("Cu", 0.3), L("Cs", 0.6, 8000), L("Ci", 0.2, 9000)] }, 40)]);
+      out.push(["Stratocumulus", skyWords({ layers: [L("Sc", 0.9, 700, "snow")], precip: { kind: "snow" } }, 20)]);
+      out.push(["Virga", skyWords({ layers: [L("Ac", 0.6, 3000, "virga")], precip: { kind: "virga" } }, 20)]);
+      const anvil = { ...L("Cs", 1, 8000), anvil: true }, mam = { over: 0.6, near: 0.7, az: 90, d: 10, base: 8000 }, storm = { az: 90, d: 27, base: 1000, top: 13000 };
+      out.push(["Mammatus overhead, under the anvil of a cumulonimbus", skyWords({ layers: [anvil] }, 4, null, { mam })]);
+      out.push(["Mammatus in the east", skyWords({ layers: [L("Cu", 0.2)] }, 4, null, { mam: { ...mam, over: 0.05 } })]);
+      out.push(["anvil of a cumulonimbus", skyWords({ layers: [anvil] }, 30)]);
+      out.push(["Scattered cumulus, with the anvil of a cumulonimbus", skyWords({ layers: [L("Cu", 0.3), anvil] }, 30)]);
+      for (const layers of [[L("Cu", 0.3)], []]) out.push(["A cumulonimbus stands 15 miles to the east", skyWords({ layers }, 30, null, { storm })]);
+      const up = (m, ...layers) => skyWords({ layers, precip: { kind: "rain" } }, 30, null, { up: m }), St = L("St", 1, 320, "rain"), Cs = L("Cs", 0.9, 8000);
+      out.push(["Drizzle falling from stratus", skyWords({ layers: [St], precip: { kind: "rain" } }, 30)], ["Over a sea of stratus.", up(1500, St)], ["Over a sea of stratus, under cirrostratus.", up(1500, St, Cs)]);
+      out.push(["Inside the stratus.", up(700, St, Cs)], ["Over scattered cumulus.", up(3000, L("Cu", 0.3))], ["Drizzle falling from stratus", up(280, St)]);
+      out.push(["Aurora borealis: strong, low in the east. Clear and dark.", skyWords({ layers: [] }, -30, null, { aurora: { name: "Aurora borealis", say: "Strong, low in the east · estimated" } })]);
+      if (/not a cloud/i.test(skyWords({ layers: [] }, 30, null, { storm }))) throw new Error("a storm in a sky without a cloud");
+      console.log(JSON.stringify({ out, full: [fullName({ genus: "Cu", species: "humilis" }), fullName({ genus: "TCu", species: "congestus" }), fullName({ genus: "Cb", species: "capillatus incus" }), fullName({ genus: "St", species: null })] }));
+    """)
+    for name, s in said["out"]:
+        assert name.lower() in s.lower() and "undefined" not in s, (name, s)
+    assert said["full"] == ["Cumulus humilis", "Cumulus congestus", "Cumulonimbus capillatus incus", "Stratus"]
+
+
 def test_lessons_lead_somewhere(know):
     topics = {t["id"]: t for t in know["topics"]}
-    maps, pages = set(know["maps"]), set(topics) | {"atlas", "maps", "words", "game"} | {f"cloud:{g}" for g in know["clouds"]}
+    maps, pages = set(know["maps"]), set(topics) | {"atlas", "maps", "words", "game"} | {f"cloud:{g}" for g in (*know["clouds"], "mammatus")}
     assert len(topics) == len(know["topics"]) >= 12
     for t in know["topics"]:
         assert t["scene"] in know["scenes"] and len(t["body"]) >= 2, t["id"]
         for go in t.get("tryIt", []):
             assert go.get("map") in (None, "radar", *maps) or go["map"].startswith("sat:"), go
             assert go.get("page") in (None, *pages), go
+            assert go.get("where") in (None, *know["where"]) and go.get("find") in (None, "mammatus", *know["clouds"]) and go.get("want") in (None, "sunset", "stars", "aurora"), go
     for key, m in know["maps"].items():
         assert m.get("learn") in (None, *pages), f"{key} points at a lesson that isn't there"
     for name, svg in know["pictures"].items():
@@ -153,19 +185,21 @@ def test_atlas_skies_are_the_clouds_they_say():
         import skies
     finally:
         sys.path.pop(0)
-    assert set(skies.VIEWS) == set(sky.GENERA)
+    assert set(skies.VIEWS) == {*sky.GENERA, "mammatus"}
     for g in skies.VIEWS:
         head, _, _ = sky.unpack(sky.pack(skies.box(sky, f"atlas-{g}", 38.0, None, 250.0), {}))
         found = {ly["genus"] for ly in head["layers"]} | {c.get("genus", "Cb") for c in head["cells"]}
         # (the towers and the storm stand well away from the point, whose own column is what is named)
-        assert g in found or g in ("TCu", "Cb"), (g, found)
+        assert head["mammatus"] > 0.5 if g == "mammatus" else g in found or g in ("TCu", "Cb"), (g, found)
+        # (and the ice a storm has spread out overhead is its anvil, not a cirrostratus)
+        assert any(ly.get("anvil") for ly in head["layers"]) == (g == "mammatus"), (g, head["layers"])
 
 
 def test_haze_has_no_seam_at_eye_level(tmp_path):
     """The air a level look goes through, against adding it up piece by piece: a shortcut for level rays once drew a stripe along the horizon."""
     r = run(tmp_path, r"""
-      const { BG_FS } = await import(`${JS}/sky/shaders.js`);
-      const body = BG_FS.match(/float airDepth\(vec3 ro, vec3 rd, float t, float H\) \{([\s\S]*?)\n\}/)[1].replace(/\/\/.*$/gm, "").replace(/\bfloat /g, "let ");
+      const { COMMON } = await import(`${JS}/sky/shaders.js`);
+      const body = COMMON.match(/float airDepth\(vec3 ro, vec3 rd, float t, float H\) \{([\s\S]*?)\n\}/)[1].replace(/\/\/.*$/gm, "").replace(/\bfloat /g, "let ");
       const air = new Function("ro", "rd", "t", "H", "u_elev", "max", "abs", "exp", body);
       let worst = 0;
       for (const H of [8, 1.3]) for (const elev of [0, 1.6]) for (const t of [2, 20, 600]) for (let z = -0.0021; z <= 0.06; z += 0.0007) {
@@ -192,3 +226,43 @@ def test_rain_falls_only_under_its_cloud(tmp_path):
     """)
     assert r["ground"] > 0.1 and r["snow"] > 0.1 and r["unmarked"] > 0.1
     assert r["over"] < 0.01 and r["overPlain"] < 0.01, "no rain out of a blue sky, over the cloud it falls from"
+
+
+# ------------------------------------------------------------------ "Show me where"
+
+def test_what_can_be_pointed_at_is_on_a_map(know):
+    maps, ids = set(know["maps"]), {p.id for p in PRODUCTS} | {"radar", "aurora"}
+    for name, w in know["where"].items():
+        assert w["map"] in maps & ids and w["none"] and (w.get("title") or w.get("front")), name
+        assert sum(k in w for k in ("front", "hilo", "least", "most", "strikes")) == 1, name
+    assert set(filter(None, know["pointed"].values())) <= set(know["where"]) and set(know["said"]) <= set(know["where"])
+    assert know["pointed"]["ptype"] and know["pointed"]["t2m"] is None, "nobody needs showing where temperature is"
+
+
+def test_the_strongest_places_on_a_grid(tmp_path):
+    r = run(tmp_path, """
+      const { peaks } = await import(`${JS}/where.js`);
+      // a map of the whole Earth in whole degrees with three humps, two of them close together, one across the date line
+      const w = 360, h = 181, q = new Uint16Array(w * h).fill(1), put = (lat, lon, v) => { for (let j = -6; j <= 6; j++) for (let i = -6; i <= 6; i++) { const jj = 90 - lat + j, ii = ((lon + i) % 360 + 360) % 360, x = v * Math.exp(-(i * i + j * j) / 8); q[jj * w + ii] = Math.max(q[jj * w + ii], Math.round(x / 10) + 1); } };
+      put(35, -90, 3000); put(36, -87, 2500); put(-30, 179, 4000);
+      const entry = { header: { w, h, kind: "scalar", scale: 10, offset: 0, grid: { type: "latlon", ni: w, nj: h, la1: 90, lo1: 0, dlat: -1, dlon: 1, wrap: true } }, comps: [q] };
+      const all = peaks(entry, { least: 1000 }, [-60, 60, -180, 180], 1), low = peaks(entry, { most: 0 }, [-60, 60, -180, 180], 5), none = peaks(entry, { least: 9000 }, [-60, 60, -180, 180], 1);
+      console.log(JSON.stringify({ all: all.map((p) => [p.lat, p.lon, Math.round(p.strength)]), low: low.length, none: none.length }));
+    """)
+    near = lambda p, lat, lon: abs(p[0] - lat) < 0.7 and abs(p[1] - lon) < 0.7  # noqa: E731
+    assert near(r["all"][0], -30, 179) and near(r["all"][1], 35, -90) and len(r["all"]) <= 3
+    assert r["all"][0][2] > 3700 and r["low"] > 20 and r["none"] == 0
+
+
+def test_never_a_sun_over_likely_rain(tmp_path):
+    r = run(tmp_path, """
+      const { digest } = await import(`${JS}/forecast.js`), { setTimeZone } = await import(`${JS}/time.js`);
+      setTimeZone("UTC");
+      // three models that each have a shower at another hour of tomorrow, and call the sky mostly clear
+      const t0 = Math.floor(Date.now() / 86400000) * 86400, time = Array.from({ length: 96 }, (_, k) => t0 + 3600 * k);
+      const m = (at, cold) => ({ temperature_2m: time.map(() => (cold ? -4 : 12)), precipitation: time.map((_, k) => (k === at ? 1.2 : 0)), snowfall: time.map((_, k) => (cold && k === at ? 1.2 : 0)), weather_code: time.map(() => 1), cloud_cover: time.map(() => 15) });
+      const d = (cold) => digest({ time, models: { a: m(30, cold), b: m(33, cold), c: m(36, cold) } }).days[1], same = digest({ time, models: { a: m(30), b: m(30), c: m(30) } });
+      console.log(JSON.stringify({ wet: d(false), snow: d(true), hour: [same.hourly.code[30], same.hourly.chance[30]], dry: same.days[2].code }));
+    """)
+    assert r["wet"]["chance"] >= 60 and r["wet"]["code"] == 61 and r["snow"]["code"] == 73
+    assert r["hour"][1] >= 60 and r["hour"][0] == 61 and r["dry"] < 45

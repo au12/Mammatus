@@ -11,7 +11,15 @@ export const runTime = (run) => Date.UTC(+run.slice(0, 4), +run.slice(4, 6) - 1,
 
 // The model hours that bracket time t (epoch s): HRRR, then RRFS, then GFS (or the map's own model/run when
 // it has cloud water), then the Open-Meteo estimate. `blocked` holds models that failed for this point.
-export function plan(app, t, lat, lon, { source = "auto", blocked = new Set() } = {}) {
+// visit: { run }, for a sky somebody was taken to: from the same file of the whole planet that said what stands there.
+export function plan(app, t, lat, lon, { source = "auto", blocked = new Set(), visit = null } = {}) {
+  if (visit && !blocked.has("gfs05")) {
+    const runs = app.runs.gfs || [];
+    for (const r of [runs.find((x) => x.run === visit.run), ...runs].filter(Boolean)) {
+      const hr = (t - runTime(r.run)) / 3600, fa = Math.floor(hr / 3 + 1e-6) * 3, fb = hr - fa > 0.006 ? fa + 3 : fa;
+      if (fa >= 3 && r.steps?.includes(fa) && r.steps.includes(fb)) return { kind: "model", model: "gfs05", run: r.run, fa, fb, mix: fb === fa ? 0 : (hr - fa) / 3 };
+    }
+  }
   if (ESTIMATED.has(source)) return estimatedPlan(source, t);
   const models = app.catalog.sky?.models || [];
   const map = app.state.source;
@@ -140,15 +148,34 @@ function groundCloud(vol, aux, terrain) {
   return any;
 }
 
+// What a cloud is like (its base and top, how heaped, how icy) is carried on a kilometre above and below it, where its
+// cover is none: read between two levels, a cloud's edge then keeps the cloud's own character, instead of sliding
+// toward "a flat sheet lying on the ground", which is what zeros say.
+function carryOut(vol, aux) {
+  const L = N * N * 4;
+  for (const dir of [-1, 1]) for (let i = 0; i < N * N; i++) {
+    let left = 0, src = -1;
+    for (let n = 0; n < NZ; n++) {
+      const o = (dir > 0 ? n : NZ - 1 - n) * L + i * 4;
+      if (aux[o + 3] > 0) { src = o; left = 4; continue; }
+      if (left-- <= 0) continue;
+      aux[o + 1] = aux[src + 1]; aux[o + 2] = aux[src + 2]; aux[o + 3] = aux[src + 3];
+      vol[o] = vol[src]; vol[o + 1] = vol[src + 1];
+    }
+  }
+}
+
 function derive(head, vol, aux) {
   const terrain = new Float32Array(N * N);
   for (let i = 0; i < N * N; i++) terrain[i] = (head.terrain[i] || 0) / 1000;
   // (decoded frames are kept: copies, so the cache's bytes stay as the server sent them)
   vol = Uint8Array.from(vol); aux = Uint8Array.from(aux);
   const grounded = groundCloud(vol, aux, terrain);
+  carryOut(vol, aux);
   const wind = new Float32Array(NZ * 4);
   for (let k = 0; k < NZ; k++) { wind[k * 4] = head.profile.u[k] || 0; wind[k * 4 + 1] = head.profile.v[k] || 0; }
-  // anvils: ice cloud aloft with clear air under it; mammatus hang from their base
+  // anvils: ice cloud aloft with clear air under it; mammatus hang from their base (the server goes by the same rule
+  // when it says where they can be seen from: pouches() in data/sky.py)
   const anvil = new Float32Array(N * N * 2);
   if (head.mammatus > 0) {
     const strength = new Float32Array(N * N), base = new Float32Array(N * N);

@@ -1,8 +1,11 @@
-// What the map is showing: its name in plain words, its colours with ticks in the user's units and a marker that
+// What the map is showing: its name, its colours with ticks in the user's units and a marker that
 // follows the pointer, and, a tap away, how to read it.
 import { h, onOutside } from "../util.js";
 import { icon } from "./icons.js";
-import { mapInfo } from "../know.js";
+import { mapInfo, familyOf } from "../know.js";
+import { hasMap, keyOf } from "./picker.js";
+import { whereOn } from "../where.js";
+import { cmapOf } from "../layers.js";
 import { cssGradient, legendPos } from "../colormaps.js";
 import { toDisplay, label, units } from "../units.js";
 import { when } from "../time.js";
@@ -49,6 +52,8 @@ export class Legend {
     this.main = h("div");
     this.extra = h("div", { class: "ovl-rows" });
     this.el.append(this.main, this.extra);
+    // (on a phone it is one line until it is touched)
+    this.main.addEventListener("click", (e) => { if (!e.target.closest("button")) this.el.classList.toggle("open"); });
     document.getElementById("ui").append(this.el);
     this.marker = null;
   }
@@ -71,12 +76,15 @@ export class Legend {
     if (!s) return;
     const info = mapInfo(s, app.catalog);
     if (!info) return;          // (a product this server doesn't have: a stale link or saved view)
-    const cmapId = s.type === "radar" ? "mrms" : s.type === "sat" ? null : app.catalog.products.find((x) => x.id === s.product)?.cmap;
+    const cmapId = cmapOf(s, app.catalog);
     const cm = cmapId ? app.catalog.colormaps[cmapId] : null;
     this.kind = cm?.unit; this.cm = cm;
-    const unit = !cm ? "" : cm.mode === "category" ? "light to heavy" : label(cm.unit);
-    this.askBtn = h("button", { class: "ask", "aria-expanded": "false", onclick: () => this.explain() }, h("span", { html: icon("info", 16) }), h("span", {}, "How to read this"));
+    const unit = !cm ? "" : cm.mode === "category" ? "light to heavy" : cm.unit === "aurora" ? "faint to strong" : label(cm.unit);
+    this.askBtn = h("button", { class: "ask", "aria-expanded": "false", onclick: () => this.explain() }, h("span", { html: icon("info", 16) }), h("span", {}, "What is this?"));
     el.append(h("div", { class: "lg-h" }, h("b", {}, info.name), h("span", { class: "u" }, unit), this.askBtn));
+    // near-twins of this map: a small choice between them
+    const kin = s.type === "model" ? (familyOf(s.product)?.maps || []).filter(([k]) => hasMap(app, k)) : [];
+    if (kin.length > 1) el.append(h("div", { class: "seg lg-kin", role: "group", "aria-label": "Which one" }, ...kin.map(([k, name]) => h("button", { class: k === s.product ? "sel" : "", "aria-pressed": String(k === s.product), onclick: () => app.showMap(k) }, name))));
     if (cm?.mode === "category") {
       const cols = cssGradient(cm);
       el.append(h("div", { class: "cats" }, ...cm.categories.map((c, i) => h("div", {}, h("i", { style: { background: `linear-gradient(90deg, ${c.stops[0][1]}, ${cols[i]}, ${c.stops[c.stops.length - 1][1]})` } }), c.name))));
@@ -108,7 +116,7 @@ export class Legend {
       this.srcEl.replaceChildren(h("i", { style: { background: m?.color || "var(--accent)" } }), s.best ? "Best forecast" : "Forecast", h("span", { class: "num" }, ` · ${m?.short || ""}${run ? ` ${run.slice(8, 10)}z` : ""}`), h("span", { class: "chev", html: icon("chevron", 13) }));
     } else {
       this.srcEl.disabled = true;
-      this.srcEl.replaceChildren(h("i", { class: "livedot" }), s?.type === "radar" ? "Measured by radar, minutes ago" : "Seen by satellite");
+      this.srcEl.replaceChildren(h("i", { class: "livedot" }), s?.type === "radar" ? "Measured by radar, minutes ago" : s?.type === "aurora" ? "NOAA, for the next half hour" : "Seen by satellite");
     }
   }
 
@@ -122,11 +130,12 @@ export class Legend {
     const app = this.app, s = app.state.source, info = mapInfo(s, app.catalog);
     const p = s.type === "model" ? app.catalog.products.find((x) => x.id === s.product) : null;
     this.tipEl = h("div", { class: "howto panel", role: "dialog", "aria-label": `About ${info.name}` },
-      h("div", { class: "ht-h" }, h("b", {}, info.name), info.pro && info.pro !== info.name ? h("small", {}, `Forecasters call it ${info.pro.toLowerCase().replace("cape", "CAPE").replace("mrms", "MRMS")}`) : null,
+      h("div", { class: "ht-h" }, h("b", {}, info.name), info.short ? h("small", {}, info.short) : null,
         h("button", { class: "closex", "aria-label": "Close", html: icon("x", 16), onclick: () => this.explain(false) })),
       h("p", {}, info.read), info.use ? h("p", {}, h("b", {}, "Good for: "), info.use) : null,
       p?.method ? h("p", { class: "note" }, p.method) : null,
-      info.learn ? h("button", { class: "btn sm", onclick: () => { this.explain(false); app.learn.open(info.learn); } }, h("span", { html: icon("book", 15) }), "Learn more") : null);
+      h("div", { class: "row" }, whereOn(keyOf(s)) ? h("button", { class: "btn sm primary", onclick: () => { this.explain(false); app.showWhere(whereOn(keyOf(s))); } }, h("span", { html: icon("locate", 15) }), "Show me where") : null,
+        info.learn ? h("button", { class: "btn sm", onclick: () => { this.explain(false); app.learn.open(info.learn); } }, h("span", { html: icon("book", 15) }), "Learn more") : null));
     this.el.append(this.tipEl);
     this._off = onOutside(this.tipEl, () => this.explain(false), [this.askBtn]);
   }

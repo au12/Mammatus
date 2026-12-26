@@ -6,7 +6,7 @@ import { get, post, patch, put, del } from "../api.js";
 import { field, toggleRow, seg, confirmDialog } from "./modal.js";
 import { toast, toastError } from "./toast.js";
 import { units, setUnits } from "../units.js";
-import { ago, full, timeZone, setTimeZone } from "../time.js";
+import { ago, full } from "../time.js";
 import { logoSVG } from "./logo.js";
 import * as pwa from "../pwa.js";
 
@@ -57,26 +57,32 @@ function list(app, pane, show, close) {
     el.say = (text, t) => st.replaceChildren(...[t ? h("i", { class: `dot ${t}` }) : null, h("span", {}, text)].filter(Boolean));
     return el;
   };
+  // (a page with a single switch on it is one tap too many: the switch is in the row)
+  const flip = (ic, name, status, on, fn) => {
+    const st = h("span", {}, status(on)), sw = h("i", { class: `switch${on ? " on" : ""}` });
+    const el = h("button", { class: "srow", role: "switch", "aria-checked": String(on), onclick: () => { on = !on; sw.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); st.textContent = status(on); fn(on); } }, h("span", { class: "sq", html: icon(ic, 19) }), h("span", { class: "tx" }, h("b", {}, name), h("small", {}, st)), sw);
+    return el;
+  };
   const group = (name, ...rows) => h("section", { class: "sgroup" }, h("h6", {}, name), h("div", { class: "scard" }, ...rows.filter(Boolean)));
   const notices = h("div", { class: "snotes" });
   const notice = (text, label, fn) => notices.append(h("div", { class: "snote" }, h("span", { html: icon("info", 18) }), h("span", {}, text), h("button", { class: "btn sm", onclick: fn }, label)));
-  if (!app.points.length) notice("Save your place, and its forecast and sky open by themselves.", "Add it", () => { close(); app.search.open({ then: (p) => app.goPlace(p, { save: true }) }); });
+  if (!app.points.length) notice("Save your place, and its forecast and sky open by themselves.", "Choose a place", () => { close(); app.choosePlace(); });
 
   const alerts = row("bell", "Notifications", "Checking…", "alerts"), acc = row("shield", "Account", `Signed in as ${app.user.username}`, "account");
   const me = app.user, n = app.points.length, low = app.renderer.lowPower;
   acc.say(me.totp ? `${me.username}, two-step sign-in on` : `${me.username}, two-step sign-in off`, me.totp ? "ok" : "warn");
   pane.append(notices,
     group("You", row("star", "Your places", n ? `${app.points.slice(0, 3).map((p) => p.name).join(", ")}${n > 3 ? ` and ${n - 3} more` : ""}` : "None yet", () => { close(); app.drawer.open("places"); }), alerts, acc),
-    group("How things look", row("ruler", "Units", unitWords(), "units"), row("clock", "Time zone", (app.prefs.tz || app.catalog.tz || timeZone()).replace(/_/g, " ").split("/").pop(), "time"),
+    group("How things look", row("ruler", "Units", unitWords(), "units"),
       row("map", "Map", BASE[app.basemapId()] || "Satellite pictures", "map"), row("layers", "Forecast source", app.sourceWords(), () => { close(); app.go("map"); app.picker.toggle(true, "source"); })),
-    group("This device", row("battery", "Battery saver", low ? "On: gentler on the battery" : "Off: full detail", "device"), pwa.canInstall() && !pwa.isStandalone() ? row("download", "Install Mammatus", "Full screen, faster start, notifications", () => pwa.install()) : null));
+    group("This device", flip("battery", "Battery saver", (on) => (on ? "On: calmer pictures, gentler on the battery" : "Off: full detail"), !!(app.prefs.lowPower ?? low), (on) => { app.savePref("lowPower", on); toast("This starts after a reload", { action: { label: "Reload", fn: () => setTimeout(() => location.reload(), 1300) }, ms: 9000 }); }), pwa.canInstall() && !pwa.isStandalone() ? row("download", "Install Mammatus", "Full screen, faster start, notifications", () => pwa.install()) : null));
   let people, server;
   if (me.role === "admin") {
     people = row("users", "People", "Checking…", "people"); server = row("server", "Server", "Checking…", "server");
     pane.append(group("This server", people, server));
   }
   pane.append(group("Help", row("help", "Show me around", "A one-minute tour", () => { close(); app.startTour(); }), row("book", "Learn the weather", "Lessons, cloud atlas, weather words", () => { close(); app.learn.open(); }),
-    row("grid", "Keyboard shortcuts", "For the desktop", "help"), row("info", "About", `Version ${app.catalog.version}, and where the data comes from`, "about")),
+    matchMedia("(pointer: coarse)").matches ? null : row("grid", "Keyboard shortcuts", "For the desktop", "help"), row("info", "About", `Version ${app.catalog.version}, and where the data comes from`, "about")),
   h("p", { class: "sfoot" }, `Mammatus ${app.catalog.version} · `, h("a", { href: "https://github.com/au12/Mammatus", target: "_blank", rel: "noopener" }, "au12/Mammatus on GitHub")));
 
   // the states that take a question to the server fill in as they come
@@ -97,9 +103,7 @@ const saved = (what) => toast(what, { type: "ok", ms: 1600 });
 
 const PAGES = {
   units: { title: "Units", intro: "How numbers are written everywhere in Mammatus. Changes show at once and follow you to your other devices.", render: unitsPage },
-  time: { title: "Time zone", intro: "Every hour in Mammatus is shown on this clock, whichever place you look at.", render: timePage },
   map: { title: "Map", intro: "What lies under the weather, and what is drawn on top of it.", render: mapPage },
-  device: { title: "Battery saver", intro: "For phones and laptops that should last the day.", render: devicePage },
   alerts: { title: "Notifications", intro: "Mammatus can watch your places and tell this device when something is coming, even when it is closed.", render: notifications },
   account: { title: "Account", intro: null, render: account },
   people: { title: "People", intro: "Who can sign in to this server, and links to invite more.", render: users },
@@ -119,15 +123,6 @@ function unitsPage(app, p) {
     field("Height", seg([["ft", "Feet"], ["m", "Meters"]], U.height, (v) => set({ height: v }))));
 }
 
-function timePage(app, p) {
-  const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [timeZone()];
-  const cur = app.prefs.tz || app.catalog.tz || timeZone(), mine = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const sel = h("select", { class: "input" }, ...zones.map((z) => h("option", { value: z, selected: z === cur }, z.replace(/_/g, " "))));
-  const pick = (z) => { setTimeZone(z); app.savePref("tz", z); app.onUnitsChanged(); sel.value = z; saved("Time zone changed"); };
-  sel.addEventListener("change", () => pick(sel.value));
-  p.append(field("Time zone", sel), mine && mine !== cur && zones.includes(mine) ? h("button", { class: "btn", onclick: () => pick(mine) }, `Use this device's: ${mine.replace(/_/g, " ")}`) : "");
-}
-
 function mapPage(app, p) {
   p.append(field("Under the weather", seg([["esri", "Satellite"], ["s2", "Sentinel-2"], ["classic", "Classic"], ["dark", "Dark"]], app.basemapId(), (v) => { app.savePref("basemap", v); app.applyBasemap(v); saved("Map changed"); }), "Satellite pictures also dress the ground in the Sky view. Dark makes the weather stand out most."));
   const opacity = h("input", { type: "range", min: 40, max: 100, value: Math.round((app.prefs.opacity ?? 0.88) * 100) });
@@ -140,17 +135,11 @@ function mapPage(app, p) {
     toggleRow("Open where I left off", "Off opens on your first place.", app.prefs.rememberView !== false, (v) => app.savePref("rememberView", v)));
 }
 
-function devicePage(app, p) {
-  const on = app.renderer.lowPower;
-  p.append(stateCard(on ? "ok" : "off", on ? "Battery saver is on" : "Battery saver is off", on ? "Fewer wind streaks, calmer animation, and the sky settles sooner." : "Everything runs at full detail."),
-    toggleRow("Battery saver", "On from the start on phones. A change takes effect when Mammatus reloads.", on, (v) => { app.savePref("lowPower", v); toast("This starts after a reload", { action: { label: "Reload", fn: () => setTimeout(() => location.reload(), 1300) }, ms: 9000 }); }));
-}
-
 function keysPage(app, p) {
   const t = (rows) => h("table", { class: "t" }, ...rows.map(([k, v]) => h("tr", {}, h("td", {}, h("span", { class: "kbd" }, k)), h("td", {}, v))));
-  p.append(h("h4", {}, "Everywhere"), t([["/", "Search"], ["M", "Map"], ["F", "Forecast"], ["S", "Sky"], ["?", "Learn"], ["Space", "Play or pause"], ["← →", "An hour back or on"], ["Esc", "Close, or back"]]),
+  p.append(h("h4", {}, "Everywhere"), t([["/", "Search"], ["M", "Map"], ["F", "Forecast"], ["S", "Sky"], ["?", "Learn"], ["Space", "Play or pause"], ["← →", "An hour back or on"], ["Esc", "Close, or step out of one thing"]]),
     h("h4", {}, "On the map"), t([["L", "All maps"], ["G", "Globe or flat map"], ["+ −", "Zoom"]]),
-    h("h4", {}, "In the sky"), t([["Shift ← →", "Five minutes back or on"], ["↑ ↓", "Higher or lower"], ["F", "Fly over the clouds, and back down"], ["G", "Ground or side view"], ["N", "Now"], ["C", "Constellations"], ["H", "Hide the controls"]]));
+    h("h4", {}, "In the sky"), t([["Shift ← →", "Five minutes back or on"], ["↑ ↓", "Higher or lower"], ["F", "Fly up over the clouds, or land"], ["G", "Side view, and back in"], ["N", "Now"], ["R", "Surprise me: another sky"], ["C", "Star map"], ["P", "Keep it as a postcard"], ["H", "Just the sky"]]));
 }
 
 // ------------------------------------------------------------------ notifications
@@ -194,33 +183,56 @@ async function notifications(app, p, ctx) {
     const pp = r.params;
     if (r.kind === "nws") return [`Weather Service ${pp.types === "all" ? "alerts" : pp.types || "warnings"} at ${pointName(r.pointId)}`, `${pp.minSeverity || "Moderate"} or worse`];
     if (r.kind === "threshold") { const m = metrics[pp.metric]; return [`${m.label} ${pp.metric === "tmin" ? "≤" : "≥"} ${pp.value} ${m.unit} at ${pointName(r.pointId)}`, `Within ${pp.hours || 48} h, any of ${pp.models?.length || "the default"} models`]; }
+    if (r.kind === "good_skies") return [`Good skies at ${pointName(r.pointId)}`, ["sunset", "dark", "aurora"].filter((k) => pp[k] !== false).map((k) => ({ sunset: "colorful sunsets", dark: "clear dark nights", aurora: "the aurora" })[k]).join(", ") || "Nothing ticked"];
     if (r.kind === "precip_soon") return [`Rain or snow about to start at ${pointName(r.pointId)}`, "About an hour ahead"];
     if (r.kind === "run") return [`New ${app.model(pp.model)?.short || pp.model} run`, pp.complete === false ? "When the first hours arrive" : "When the run finishes"];
     return [r.kind, ""];
   };
+  // Good skies: one switch for home, and what counts as one
+  const skiesBox = h("div");
+  rulesHead.before(skiesBox);
+  const renderSkies = (rule) => {
+    const home = app.points.find((x) => x.id === rule?.pointId) || app.points[0];
+    if (!home) { skiesBox.replaceChildren(h("div", { class: "subcard" }, h("b", {}, "Good skies"), h("p", { class: "note" }, "A colorful sunset, a clear dark night, the aurora: Mammatus can tell you beforehand. It needs to know where you are."), h("button", { class: "btn primary", onclick: () => { ctx.close?.(); app.choosePlace(() => app.openSettings("notifications")); } }, h("span", { html: icon("search", 15) }), "Choose a place"))); return; }
+    const on = !!rule?.enabled, params = rule?.params || { sunset: true, dark: true, aurora: true };
+    const put_ = async (o) => { try { rule = await app.goodSkiesOn(home, { quiet: true, rule, ...o }); renderSkies(rule); } catch (err) { toastError(err); } };
+    skiesBox.replaceChildren(h("div", { class: "subcard skies" }, toggleRow(`Good skies at ${home.name}`, "A colorful sunset, a clear dark night, the aurora. At most one a day.", on, (v) => put_({ enabled: v })),
+      on ? h("div", { class: "ticks" }, ...[["sunset", "Colorful sunset", "75 minutes before"], ["dark", "Clear dark night", "Around 5 PM"], ["aurora", "Aurora (northern or southern lights)", "As soon as it is known"]].map(([k, name, sub]) => h("label", {}, h("input", { type: "checkbox", checked: params[k] !== false, onchange: (e) => put_({ params: { ...params, [k]: e.currentTarget.checked } }) }), h("span", {}, h("b", {}, name), h("small", {}, sub))))) : null));
+  };
   const renderRules = async () => {
     const rules = await get("/rules");
-    rulesBox.replaceChildren(...rules.map((r) => {
+    renderSkies(rules.find((r) => r.kind === "good_skies") || null);
+    const others = rules.filter((r) => r.kind !== "good_skies");
+    rulesBox.replaceChildren(...others.map((r) => {
       const [t, s] = describe(r);
-      const sw = h("button", { class: `switch${r.enabled ? " on" : ""}`, "aria-label": "Enabled", onclick: async () => {
-        r.enabled = !r.enabled; sw.classList.toggle("on", r.enabled);
+      const sw = h("button", { class: `switch${r.enabled ? " on" : ""}`, role: "switch", "aria-checked": String(!!r.enabled), "aria-label": t, onclick: async () => {
+        r.enabled = !r.enabled; sw.classList.toggle("on", r.enabled); sw.setAttribute("aria-checked", String(r.enabled));
         await put(`/rules/${r.id}`, { kind: r.kind, pointId: r.pointId, params: r.params, enabled: r.enabled }).catch(toastError);
       } });
       return h("div", { class: "item", style: { gridTemplateColumns: "1fr auto auto" } }, h("div", {}, h("b", {}, t), h("small", {}, s)), sw,
-        h("button", { class: "closex", title: "Delete", html: icon("trash", 16), onclick: async () => { await del(`/rules/${r.id}`); renderRules(); } }));
+        h("button", { class: "closex", title: "Delete", "aria-label": `Delete: ${t}`, html: icon("trash", 16), onclick: async () => { await del(`/rules/${r.id}`); renderRules(); } }));
     }));
-    if (!rules.length) rulesBox.append(h("div", { class: "note" }, "Nothing yet. Add one below: a warning at home, say, or four inches of snow within three days."));
+    // one tap each, with home filled in, for what most people want; what is there already isn't offered again
+    const home = app.points[0], has = (k, m) => others.some((r) => r.kind === k && (!m || r.params.metric === m));
+    const offers = home ? [["Weather warnings", "nws", { types: "warnings", minSeverity: "Moderate" }], ["Rain about to start", "precip_soon", {}], ["Snow, two inches or more", "threshold", { metric: "snow", value: 2, hours: 72 }], ["A freeze", "threshold", { metric: "tmin", value: 32, hours: 24 }]].filter(([, k, q]) => !has(k, q.metric)) : [];
+    if (offers.length) rulesBox.append(h("div", { class: "offers" }, h("small", {}, `At ${home.name}:`), ...offers.map(([name, kind, params]) => h("button", { class: "btn sm", onclick: async () => {
+      try { await post("/rules", { kind, pointId: home.id, params, enabled: true }); toast(`Added: ${name.toLowerCase()}`, { type: "ok", body: (await pwa.currentSubscription().catch(() => null)) ? "" : "Turn on notifications on this device to get it when Mammatus is closed." }); renderRules(); } catch (err) { toastError(err); }
+    } }, h("span", { html: icon("plus", 14) }), name))));
+    // and what was set from a card in the Sky
+    const due = await get("/reminders", { quiet: true }).catch(() => []);
+    remBox.replaceChildren(...(due.length ? [h("h4", {}, "Reminders"), h("div", { class: "list" }, ...due.map((r) => h("div", { class: "item" }, h("div", {}, h("b", {}, r.title), h("small", {}, full(new Date(r.at * 1000)))), h("button", { class: "closex", title: "Delete", html: icon("trash", 16), onclick: async () => { await del(`/reminders/${r.id}`).catch(toastError); renderRules(); } }))))] : []));
   };
-  await renderRules();
 
-  // add rule form
-  const form = h("div", { class: "subcard" });
-  p.append(form);
+  const remBox = h("div");
+  // anything else, spelled out
+  const form = h("div", { class: "subcard" }), more = h("details", { class: "moreform" }, h("summary", {}, h("span", { html: icon("plus", 15) }), "Something else"), form);
+  p.append(more, remBox);
+  await renderRules();
   let kind = "nws";
   const drawForm = () => {
     form.replaceChildren(h("div", { style: { marginBottom: "10px" } }, seg([["nws", "Warnings"], ["precip_soon", "Rain soon"], ["threshold", "A number"], ["run", "New forecast"]], kind, (v) => { kind = v; drawForm(); })));
     const needsPoint = kind !== "run";
-    if (needsPoint && !app.points.length) { form.append(h("div", { class: "note" }, "Save a place first: tap the map, then the star on its card.")); return; }
+    if (needsPoint && !app.points.length) { form.append(h("p", { class: "note", style: { margin: "0 0 10px" } }, "For which place?"), h("button", { class: "btn primary", onclick: () => { ctx.close?.(); app.choosePlace(() => app.openSettings("notifications")); } }, h("span", { html: icon("search", 15) }), "Choose a place")); return; }
     const pointSel = h("select", { class: "input" }, ...app.points.map((x) => h("option", { value: x.id }, x.name)));
     const inputs = {};
     if (needsPoint) form.append(field("Place", pointSel));
@@ -421,6 +433,8 @@ function about(app, p) {
   p.append(h("div", { style: { display: "grid", justifyItems: "center", gap: "10px", padding: "10px 0 6px", textAlign: "center" } },
     h("div", { html: logoSVG({ size: 76, loop: true, cls: "mm-brief" }) }), h("h3", { style: { margin: 0, fontWeight: 650, letterSpacing: ".02em" } }, "Mammatus"),
     h("span", { class: "note" }, `Version ${app.catalog.version}`)),
-  h("h4", {}, "Data"),
-  h("p", { class: "note" }, "Model data: NOAA HRRR, RRFS and GFS via the NOAA Open Data Dissemination program; ECMWF IFS and AIFS open data (CC BY 4.0). Radar: NOAA MRMS. Lightning: NOAA GOES-R Geostationary Lightning Mapper. Fronts: NWS Weather Prediction Center. Satellite: courtesy of SSEC, University of Wisconsin–Madison (RealEarth). Alerts: National Weather Service. Point forecasts and soundings: Open-Meteo (CC BY 4.0). Basemap: Natural Earth and US Census via us-atlas. Earth imagery: NASA Blue Marble and Black Marble. Satellite base map: Esri World Imagery (Esri, Maxar, Earthstar Geographics, and the GIS User Community). Sentinel-2 base map: Sentinel-2 cloudless 2024 by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2024). Stars: Yale Bright Star Catalog. Constellation figures: d3-celestial by Olaf Frohn (BSD-3-Clause)."));
+  ...[["Weather", "Model data: NOAA HRRR, RRFS and GFS via the NOAA Open Data Dissemination program; ECMWF IFS and AIFS open data (CC BY 4.0). Radar: NOAA MRMS. Lightning: NOAA GOES-R Geostationary Lightning Mapper. Fronts: NWS Weather Prediction Center. Aurora: NOAA Space Weather Prediction Center. Satellite: courtesy of SSEC, University of Wisconsin–Madison (RealEarth). Alerts: National Weather Service. Point forecasts and soundings: Open-Meteo (CC BY 4.0)."],
+    ["The Earth", "Basemap: Natural Earth and US Census via us-atlas. Earth imagery: NASA Blue Marble and Black Marble. Satellite base map: Esri World Imagery (Esri, Maxar, Earthstar Geographics, and the GIS User Community). Sentinel-2 base map: Sentinel-2 cloudless 2024 by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2024). Terrain: Terrain Tiles on AWS (Mapzen/Tilezen Joerd, with data from USGS, NOAA and national surveys). Land cover: © ESA WorldCover project, contains modified Copernicus Sentinel data (2021) processed by the ESA WorldCover consortium (CC BY 4.0)."],
+    ["The night", "Stars: Yale Bright Star Catalog. Constellation figures: d3-celestial by Olaf Frohn (BSD-3-Clause). Constellation borders: Roman 1987, CDS VI/42. Moon: NASA's Scientific Visualization Studio. Jupiter, Saturn and Mars: Solar System Scope (CC BY 4.0). Nebulae and galaxies: ESO, ESA/Hubble and NOIRLab (CC BY 4.0), each credited on its card. Satellite orbits: CelesTrak."]].flatMap(([t, words]) => [h("h4", {}, t), h("p", { class: "note" }, words)]),
+  h("p", { class: "note" }, h("a", { href: "https://github.com/au12/Mammatus/blob/main/docs/credits.md", target: "_blank", rel: "noopener" }, "All of it, with licenses")));
 }

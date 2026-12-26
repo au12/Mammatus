@@ -40,6 +40,13 @@ from .data.satellite import SatelliteService
 from .data.lightning import LightningService
 from .data.fronts import FrontsService
 from .data.sky import SkyService
+from .data.planet import PlanetService
+from .data.trips import TripService
+from .data.aurora import AuroraService
+from .data.orbits import OrbitService
+from .data.goodsky import GoodSkies
+from .data.landcover import LandCoverService
+from .data.postcards import MAX_BYTES as POSTCARD_BYTES, Postcards
 from .data.terrain import TerrainService, TileSource
 from .db import get_db
 from .events import EventHub
@@ -75,6 +82,7 @@ SECURITY_HEADERS = [
 api_limiter = RateLimiter(900, 60)
 anon_limiter = RateLimiter(120, 60)
 MAX_BODY = 256 * 1024
+BIG_BODY = {("POST", "/api/postcards"): POSTCARD_BYTES}      # the one thing people send that is larger: a picture, signed in
 
 
 def _json(send_status: int, detail: str, extra: dict | None = None) -> Response:
@@ -150,8 +158,9 @@ class GuardMiddleware:
                 origin = headers.get("origin")
                 if origin and origin != "null" and not self._origin_ok(origin, peer, headers):
                     return await _json(403, "Cross-origin request blocked")(scope, receive, send_wrapper)
+                limit = BIG_BODY.get((method, path), MAX_BODY) if user else MAX_BODY
                 try:
-                    if int(headers.get("content-length") or 0) > MAX_BODY:
+                    if int(headers.get("content-length") or 0) > limit:
                         return await _json(413, "Request too large")(scope, receive, send_wrapper)
                 except ValueError:
                     return await _json(400, "Bad length")(scope, receive, send_wrapper)
@@ -161,8 +170,8 @@ class GuardMiddleware:
                     scope, receive, send_wrapper)
             if method not in ("GET", "HEAD", "OPTIONS"):
                 # A chunked body has no Content-Length to check: count what actually arrives, so no
-                # request (signed in or not) can make the server hold more than MAX_BODY in memory.
-                body = await _read_body(receive, MAX_BODY)
+                # request (signed in or not) can make the server hold more than its limit in memory.
+                body = await _read_body(receive, limit)
                 if body is None:
                     return await _json(413, "Request too large")(scope, receive, send_wrapper)
                 receive = _replay(body, receive)
@@ -227,6 +236,7 @@ async def _cleanup_loop(svc) -> None:
             loop = asyncio.get_running_loop()
             removed = await loop.run_in_executor(None, svc.frames.cache.cleanup, protected, settings.retention_hours)
             removed += await loop.run_in_executor(None, svc.sky.cleanup)
+            removed += await loop.run_in_executor(None, svc.planet.cleanup)
             removed += await loop.run_in_executor(None, svc.terrain.cleanup)
             if removed:
                 log.info("cache cleanup freed %.1f MB", removed / 1e6)
@@ -279,6 +289,13 @@ async def lifespan(app: FastAPI):
             terrain_source(settings),
             int(settings.terrain_cache_gb * 1024**3)),
     )
+    svc.cover = svc.terrain.cover = LandCoverService(svc.terrain.root, frames.pool, svc.terrain.enabled)
+    svc.planet = PlanetService(svc.sky, runs, settings.cache_dir)
+    svc.aurora = AuroraService()
+    svc.orbits = OrbitService(settings.cache_dir)
+    svc.trips = TripService(svc.planet, svc.aurora, db)
+    svc.skies = engine.skies = GoodSkies(om, svc.aurora)
+    svc.postcards = Postcards(settings.data_dir)
     app.state.svc = svc
     background = os.environ.get("MAMMATUS_BACKGROUND", "1") != "0"  # tests turn polling off
     if background:

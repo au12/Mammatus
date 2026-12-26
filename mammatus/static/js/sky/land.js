@@ -1,12 +1,17 @@
 // What the land looks like: satellite imagery laid over the Sky view's terrain.
 //
 // Six square pictures of the country around the point, one inside the other (from 1.25 km to each side of it
-// to 256), pieced together from the same free tiles the map uses and handed to the renderer as the layers of
+// to 256), pieced together from the same free tiles the map can show and handed to the renderer as the layers of
 // one texture. They are asked for coarsest first, so the land is never bare for long, and kept for the last few
-// places. Without them (offline, or a plain base map chosen) the ground keeps the Blue Marble's colours.
+// places. Without them (offline) the ground keeps the Blue Marble's colours.
+//
+// All but the innermost are the Sentinel-2 mosaic: one summer's colours at every scale, so the country goes on evenly
+// from the next field to the horizon and its woods can be told from its meadows. Right around the point a metre
+// matters more: that is Esri's, brought to the tone of the one around it (it may have been taken in January).
 import { BASEMAPS } from "../engine/tiles.js";
 
 export const LAND_HALF = [1.25, 3.6, 10.5, 31, 90, 256];
+const FROM = ["esri", "s2", "s2", "s2", "s2", "s2"];
 const EARTH = 6371.0, DEG = Math.PI / 180;
 const TILE = 256;
 
@@ -36,9 +41,15 @@ function meanColor(cv, share = 1) {
   return c;
 }
 
+// lets so many through at a time, in the order they came
+function gate(free) {
+  const waiting = [];
+  return { enter: () => (free > 0 ? (free--, null) : new Promise((r) => waiting.push(r))), leave: () => { const next = waiting.shift(); if (next) next(); else free++; } };
+}
+
 // One picture: size pixels square, half km to each side of the point. Resolves with null when too little of
 // it could be had.
-async function picture(src, lat, lon, half, size, signal) {
+async function picture(src, lat, lon, half, size, signal, door) {
   const W = worldKm(lat);
   // the zoom whose pixels are about this picture's (a little coarser rather than four times the tiles)
   const z = Math.max(2, Math.min(src.maxZ, Math.round(Math.log2(W / (2 * half) * size / TILE) - 0.15)));
@@ -54,23 +65,32 @@ async function picture(src, lat, lon, half, size, signal) {
   // from the middle outward
   const cx = u0 * n - 0.5, cy = v0 * n - 0.5;
   jobs.sort((a, b) => Math.hypot(a[0] - cx, a[1] - cy) - Math.hypot(b[0] - cx, b[1] - cy));
-  let got = 0, i = 0;
-  const worker = async () => {
-    while (i < jobs.length) {
-      const [x, y] = jobs[i++];
-      const im = await loadTile(src, z, x, y, signal);
-      if (!im) continue;
+  let got = 0;
+  await Promise.all(jobs.map(async ([x, y]) => {
+    await door.enter();
+    try {
+      const im = signal?.aborted ? null : await loadTile(src, z, x, y, signal);
+      if (!im) return;
       const X = (x - (u0 - r) * n) * px, Y = (y - (v0 - r) * n) * px;
       g.drawImage(im, X, Y, px + 0.6, px + 0.6);
       im.close?.();
       got++;
-    }
-  };
-  await Promise.all([1, 2, 3, 4, 5, 6].map(worker));
+    } finally { door.leave(); }
+  }));
   return got >= jobs.length * 0.6 ? cv : null;
 }
 
-const kept = new Map();       // "source@lat,lon" -> pictures of the last few places
+// The mosaic is made to look at on a dark map: its woods are nearly black. Lifted (in display colour) to what leaves send back.
+function lift(cv) {
+  const g = cv.getContext("2d", { alpha: false });
+  g.globalCompositeOperation = "lighter";
+  g.fillStyle = "rgb(17,16,6)";
+  g.fillRect(0, 0, cv.width, cv.width);
+  g.globalCompositeOperation = "source-over";
+  return cv;
+}
+
+const kept = new Map();       // "lat,lon" -> pictures of the last few places
 
 export class Land {
   constructor({ lowPower = false } = {}) {
@@ -79,29 +99,44 @@ export class Land {
   }
 
   // show(layer, picture, gain) is called as each layer comes in, coarsest first
-  async load(sourceId, lat, lon, signal, show) {
-    const src = BASEMAPS[sourceId];
-    if (!src) return;
-    const key = `${sourceId}@${lat.toFixed(3)},${lon.toFixed(3)}@${this.size}`;
+  async load(lat, lon, signal, show) {
+    const key = `${lat.toFixed(3)},${lon.toFixed(3)}@${this.size}`;
     let set = kept.get(key);
     if (set) { kept.delete(key); kept.set(key, set); }
-    else { set = { pics: LAND_HALF.map(() => null), gain: LAND_HALF.map(() => [1, 1, 1]) }; }
+    else { set = { pics: LAND_HALF.map(() => null), gain: LAND_HALF.map(() => [1, 1, 1]), from: [...FROM] }; }
+    // (all of them are asked for at once, the coarsest first in the queue; the other source stands in for one that has none)
+    const door = gate(14), jobs = [];
+    const get = async (k) => {
+      for (const id of [FROM[k], FROM[k] === "esri" ? "s2" : "esri"]) {
+        const cv = await picture(BASEMAPS[id], lat, lon, LAND_HALF[k], this.size, signal, door).catch(() => null);
+        if (cv || signal?.aborted) return cv && { cv: id === "s2" ? lift(cv) : cv, id };
+      }
+      return null;
+    };
+    for (let k = LAND_HALF.length - 1; k >= 0; k--) if (!set.pics[k]) jobs[k] = get(k);
     for (let k = LAND_HALF.length - 1; k >= 0; k--) {
       if (!set.pics[k]) {
-        const cv = await picture(src, lat, lon, LAND_HALF[k], this.size, signal);
+        const got = await jobs[k];
         if (signal?.aborted) return;
-        if (!cv) continue;
+        if (!got) continue;
+        const cv = got.cv;
         set.pics[k] = cv;
-        // Zoom levels are often photographed by different satellites in different light: each picture is
+        set.from[k] = got.id;
+        // Two sources, or one's pictures of different years, show the same land in different light: each picture is
         // brought to the tone of the one around it, so the rim between them doesn't show.
         const up = set.pics[k + 1];
         if (up) {
-          const a = meanColor(cv), b = meanColor(up, LAND_HALF[k] / LAND_HALF[k + 1]);
-          set.gain[k] = a.map((x, c) => Math.min(1.7, Math.max(0.6, (b[c] + 0.004) / (x + 0.004))) ** 0.8 * set.gain[k + 1][c]);
+          if (got.id === "s2" && set.from[k + 1] === "s2") set.gain[k] = [...set.gain[k + 1]];
+          else {
+            const a = meanColor(cv), b = meanColor(up, LAND_HALF[k] / LAND_HALF[k + 1]);
+            set.gain[k] = a.map((x, c) => Math.min(2.5, Math.max(0.10, (b[c] + 0.004) / (x + 0.004))) ** 0.95 * set.gain[k + 1][c]);
+          }
         }
       }
       show(k, set.pics[k], set.gain[k]);
     }
+    if (!set.pics.some(Boolean)) return;
+    set.attribution = [set.from.some((id, k) => set.pics[k] && id === "s2") && "Sentinel-2 cloudless 2024 by EOX", set.from.some((id, k) => set.pics[k] && id === "esri") && "Esri World Imagery"].filter(Boolean).join(", ");
     kept.set(key, set);
     while (kept.size > (this.lowPower ? 2 : 4)) kept.delete(kept.keys().next().value);
     // what grows here, from the colour of the nearest land: how green (0 desert, rock, water .. 1 woods and fields)

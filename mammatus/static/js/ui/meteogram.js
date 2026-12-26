@@ -59,6 +59,7 @@ export class Meteogram {
   set(data, point) {
     this.data = data;
     this.point = point;
+    this.tz = data.tz || null;            // (the place's own clock)
     this.draw();
   }
 
@@ -95,9 +96,9 @@ export class Meteogram {
       return s;
     };
     const dayLines = (H) => {
-      let s = "", prev = dayKey(new Date(tStart));
+      let s = "", prev = dayKey(new Date(tStart), this.tz);
       for (let t = Math.ceil(tStart / 3600000) * 3600000; t <= tEnd; t += 3600000) {
-        const k = dayKey(new Date(t));
+        const k = dayKey(new Date(t), this.tz);
         if (k !== prev) { s += `<line class="grid" x1="${x(t)}" x2="${x(t)}" y1="0" y2="${H}" stroke-dasharray="2 3"/>`; prev = k; }
       }
       return s;
@@ -205,9 +206,9 @@ export class Meteogram {
     const stepH = (tEnd - tStart) / 3600000 > 100 ? 24 : (tEnd - tStart) / 3600000 > 50 ? 12 : 6;
     for (let t = Math.ceil(tStart / 3600000) * 3600000; t <= tEnd; t += 3600000) {
       const dt = new Date(t);
-      const hr = localHour(dt);
-      if (hr === 0) ax += `<text class="axis" x="${x(t) + 3}" y="11" fill="var(--text-2)" style="font-weight:600">${weekday(dt)}</text>`;
-      else if (stepH < 24 && hr % stepH === 0) ax += `<text class="axis" x="${x(t)}" y="11" text-anchor="middle">${hourLabel(dt)}</text>`;
+      const hr = localHour(dt, this.tz);
+      if (hr === 0) ax += `<text class="axis" x="${x(t) + 3}" y="11" fill="var(--text-2)" style="font-weight:600">${weekday(dt, this.tz)}</text>`;
+      else if (stepH < 24 && hr % stepH === 0) ax += `<text class="axis" x="${x(t)}" y="11" text-anchor="middle">${hourLabel(dt, this.tz)}</text>`;
     }
     ax += `<line x1="${x(now)}" x2="${x(now)}" y1="0" y2="14" stroke="var(--accent)" stroke-width="2"/>`;
     const axis = h("div", { class: "chart", style: { margin: "0 0 4px" } });
@@ -216,17 +217,17 @@ export class Meteogram {
     // daily consensus strip
     const days = h("div", { style: { display: "grid", gridAutoFlow: "column", gridAutoColumns: "minmax(58px, 1fr)", gap: "6px", overflowX: "auto", margin: "2px 0 14px", scrollbarWidth: "none" } });
     const byDay = new Map();
-    idx.forEach((i) => { if (times[i] < now - 3600000) return; const k = dayKey(new Date(times[i])); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(i); });
+    idx.forEach((i) => { if (times[i] < now - 3600000) return; const k = dayKey(new Date(times[i]), this.tz); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(i); });
     for (const [, ii] of [...byDay].slice(0, Math.ceil(this.range) + 1)) {
       if (ii.length < 3) continue;
       const hi = median(visible.map((m) => { const s = this.series(m, "temperature_2m"); return s ? Math.max(...ii.map((i) => s[i] ?? -999)) : null; }).filter((v) => v > -900));
       const lo = median(visible.map((m) => { const s = this.series(m, "temperature_2m"); return s ? Math.min(...ii.map((i) => s[i] ?? 999)) : null; }).filter((v) => v < 900));
       const pr = median(visible.map((m) => { const s = this.series(m, "precipitation"); return s ? ii.reduce((a, i) => a + (s[i] || 0), 0) : null; }).filter((v) => v != null));
       const codes = [];
-      for (const m of visible) { const s = this.series(m, "weather_code"); if (s) for (const i of ii) if (localHour(new Date(times[i])) >= 9 && localHour(new Date(times[i])) <= 18 && s[i] != null) codes.push(s[i]); }
+      for (const m of visible) { const s = this.series(m, "weather_code"); if (s) for (const i of ii) if (localHour(new Date(times[i]), this.tz) >= 9 && localHour(new Date(times[i]), this.tz) <= 18 && s[i] != null) codes.push(s[i]); }
       const code = dominantCode(codes);
       days.append(h("div", { style: { padding: "8px 6px", borderRadius: "12px", background: "var(--panel-2)", textAlign: "center", display: "grid", justifyItems: "center", gap: "2px" } },
-        h("small", { style: { color: "var(--text-2)", fontWeight: 600, fontSize: "11px" } }, weekday(new Date(times[ii[0]]))),
+        h("small", { style: { color: "var(--text-2)", fontWeight: 600, fontSize: "11px" } }, weekday(new Date(times[ii[0]]), this.tz)),
         h("span", { html: weatherGlyph(code, false, 28) }),
         h("b", { class: "num", style: { fontSize: "13px" } }, hi != null ? `${Math.round(tempConv(hi))}°` : "—", h("span", { style: { color: "var(--text-3)", fontWeight: 500 } }, lo != null ? ` ${Math.round(tempConv(lo))}°` : "")),
         h("small", { class: "num", style: { color: pr > 0.25 ? "#8fc2ff" : "var(--text-3)", fontSize: "10.5px" } }, pr != null && pr > 0.05 ? fmt("precip", pr) : "dry")));
@@ -264,7 +265,7 @@ export class Meteogram {
       for (const i of this.idx) { const d = Math.abs(this.times[i] - t); if (d < bd) { bd = d; best = i; } }
       const xx = this.x(this.times[best]);
       for (const c of charts) { const l = c.querySelector(".xh"); if (l) { l.style.display = ""; l.setAttribute("x1", xx); l.setAttribute("x2", xx); } }
-      let html = `<b>${when(new Date(this.times[best]))}</b>`;
+      let html = `<b>${when(new Date(this.times[best]), this.tz)}</b>`;
       for (const c of charts) {
         const prim = (c._lines || []).filter((l) => l.primary && l.vals[best] != null);
         if (!prim.length) continue;

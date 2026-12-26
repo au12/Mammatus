@@ -18,7 +18,9 @@ Tiles and finished patches are cached on disk; terrain does not change, so a poi
 from __future__ import annotations
 
 import asyncio
+import functools
 import gzip
+import heapq
 import io
 import json
 import logging
@@ -109,6 +111,8 @@ class LevelPlan:
 
 def plan_level(lat: float, lon: float, half_km: float, size: int, src: TileSource, sub: int = SUB) -> LevelPlan:
     z = zoom_for(lat, 2000.0 * half_km / size, src)
+    if half_km == HALF_KM[0] and 60.0 < lat < 82.0:
+        z = min(src.max_zoom, max(z, 11))            # (the only good survey of the far north begins there)
     lats, lons = level_axes(lat, lon, half_km, size * sub)
     x, y = mercator_px(lats, lons, z, src.tile_px)
     tp, n = src.tile_px, 1 << z
@@ -144,6 +148,134 @@ def resample(mosaic: np.ndarray, plan: LevelPlan, size: int) -> np.ndarray:
     return s.reshape(size, sub, size, sub).mean(axis=(1, 3), dtype=np.float32)
 
 
+ELLIPSOID = "pgdc_5m"        # the source (by the name the tiles' server gives it) whose heights are not above the sea
+GEOID_FROM = 50.0           # the first row of data/geoid.bin: a degree of latitude a row, two of longitude a column, metres
+
+
+@functools.cache
+def _geoid_table() -> np.ndarray:
+    return np.frombuffer(Path(__file__).with_name("geoid.bin").read_bytes(), np.int8).reshape(41, 180).astype(np.float32)
+
+
+def geoid(lat: float, lon: float) -> float:
+    """How far mean sea level lies above the ellipsoid satellites measure from (EGM96), in metres; 0 south of 50 N."""
+    if lat < GEOID_FROM:
+        return 0.0
+    t = _geoid_table()
+    y, x = min(lat, 89.99) - GEOID_FROM, ((lon + 180.0) % 360.0) / 2.0
+    j, i = int(y), int(x)
+    v, u = y - j, x - i
+    top, bot = (t[r, i % 180] * (1 - u) + t[r, (i + 1) % 180] * u for r in (j, j + 1))
+    return float(top * (1 - v) + bot * v)
+
+
+def _box(a: np.ndarray, r: int) -> np.ndarray:
+    """Sums over the (2r + 1) square round each cell, edges repeated."""
+    p = np.pad(a, r + 1, mode="edge")[:-1, :-1]
+    c = np.pad(p.cumsum(0, dtype=np.float64).cumsum(1), ((1, 0), (1, 0)))
+    k = 2 * r + 1
+    return (c[k + 1:, k + 1:] - c[1:-k, k + 1:] - c[k + 1:, 1:-k] + c[1:-k, 1:-k])[: a.shape[0], : a.shape[1]]
+
+
+def _holds(made: str) -> int:
+    """How far a tile is made from heights above the ellipsoid: 0 not at all, 1 under other sources, 2 over them, 3 only."""
+    names = [w.strip().split("/")[0] for w in made.split(",") if w.strip()]
+    if ELLIPSOID not in names:
+        return 0
+    return 3 if set(names) == {ELLIPSOID} else 2 if names[0] == ELLIPSOID else 1
+
+
+def _by_its_edges(fine: np.ndarray, held: np.ndarray, tile: int, f: int, top: float, sign: float) -> np.ndarray:
+    """A tile that has such heights only under another survey's may still show nothing else: then its ground stands that
+    much higher than the next tile's, all along the edge between them."""
+    held, t = held.copy(), tile * f
+    for r in range(held.shape[0] // tile):
+        for c in range(held.shape[1] // tile):
+            if held[r * tile, c * tile] != 1:
+                continue
+            jumps = []
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                r1, c1 = r + dr, c + dc
+                if not (0 <= r1 < held.shape[0] // tile and 0 <= c1 < held.shape[1] // tile) or held[r1 * tile, c1 * tile]:
+                    continue
+                here, there = (fine[y * t:(y + 1) * t, x * t:(x + 1) * t] for y, x in ((r, c), (r1, c1)))
+                if dr:
+                    a, b, p, q = (here[0], here[1], there[-1], there[-2]) if dr < 0 else (here[-1], here[-2], there[0], there[1])
+                else:
+                    a, b, p, q = ((here[:, 0], here[:, 1], there[:, -1], there[:, -2]) if dc < 0
+                                  else (here[:, -1], here[:, -2], there[:, 0], there[:, 1]))
+                land = (a > 2.0) & (p > 2.0)
+                jumps.append(((a + 0.5 * (a - b)) - (p + 0.5 * (p - q)))[land] * sign)
+            all_ = np.concatenate(jumps) if jumps else np.zeros(0)
+            if len(all_) >= 24 and 0.5 * top < np.median(all_) < 1.6 * top:
+                held[r * tile:(r + 1) * tile, c * tile:(c + 1) * tile] = 2
+    return held
+
+
+def above_the_sea(fine: np.ndarray, coarse: np.ndarray, above: float, held: np.ndarray, tile: int = 64) -> int:
+    """Puts heights measured from the ellipsoid on the sea's level, in place.
+
+    In the far north the source's finest zooms are the ArcticDEM as it comes, whose zero is the ellipsoid: Iceland
+    stands 65 m too high there, with a wall along every beach. The coarser zooms are made from surveys that start at the
+    sea. So in the tiles that have it (``held``: what `_holds` says, by pixel of the coarse mosaic), what stands about
+    ``above`` higher than the ``coarse`` mosaic under it (whose pixels are a whole number of the fine ones) has that
+    much taken off. ``tile`` is a tile's side in pixels of the coarse mosaic."""
+    if abs(above) < 6.0 or not held.any():
+        return 0
+    f = fine.shape[0] // coarse.shape[0]
+    h, w = coarse.shape
+    top, sign = abs(above), math.copysign(1.0, above)
+    held = _by_its_edges(fine, held, tile, f, top, sign)
+    d = (fine.reshape(h, f, w, f).mean(axis=(1, 3)) - coarse) * sign
+    ok = ((held > 0) & (coarse > -5.0)).astype(np.float32)          # (far out, the sea floor says nothing)
+    seen = np.maximum(_box(ok, 3), 1e-3)
+    vote = _box(np.clip(np.abs(d) - np.abs(d - top), -top, top) / top * ok, 3) / seen          # -1 as it should be, 1 too high
+    unlike = _box(np.minimum(np.abs(d), np.abs(d - top)) * ok, 3) / seen
+    clear = (unlike < 0.24 * top) & (seen >= 1.0)                                              # one or the other
+    share = _smoothstep(-0.5, 0.5, np.where(seen < 1.0, -1.0, vote))
+    share[clear] = vote[clear] > 0.0
+    # where it lies over the rest, it is taken to be there unless the ground plainly says otherwise; not where the one
+    # goes over into the other little by little: that is a glacier that has melted since
+    gap = (held == 2) & (seen >= 1.0) & (unlike < 0.36 * top) & (vote < -0.3)
+    if gap.any():
+        slow = (d > 0.25 * top) & (d < 0.75 * top) & (np.abs(d - _box(d, 1) / 9.0) < 0.12 * top)
+        lab = label(gap)
+        wide = lab.copy()
+        for r in ((0, 1), (0, -1), (1, 0), (-1, 0)) * 2:
+            np.maximum(wide, np.roll(wide, r, (0, 1)), out=wide)
+        rim = (wide > 0) & ~gap
+        n = int(lab.max()) + 1
+        real = np.bincount(wide[rim], weights=slow[rim], minlength=n) < 0.3 * np.bincount(wide[rim], minlength=n).clip(1)
+        # (nor where it is a flat just as high as the sea is above the ellipsoid: a lagoon, where the older maps have ice)
+        flat = np.abs(d * sign + coarse - above) < 5.0
+        real &= np.bincount(lab[gap], weights=flat[gap], minlength=n) < 0.5 * np.bincount(lab[gap], minlength=n).clip(1)
+        gap &= real[lab]
+    share[held == 2] = np.where(gap, 0.0, 1.0)[held == 2]
+    share[held == 3] = 1.0
+    share[held == 0] = 0.0
+    at = lambda k: (np.arange(k * f, dtype=np.float64) + 0.5) / f - 0.5
+    lift = sample_grid(share, at(w), at(h))
+    whole = np.repeat(np.repeat((share <= 0.0) | (share >= 1.0), f, 0), f, 1)
+    lift[whole] = np.repeat(np.repeat(share, f, 0), f, 1)[whole]
+    # where one gives way to the other, pixel by pixel
+    around = _box(share, 2) / 25.0
+    for j, i in np.argwhere((clear | (held == 2)) & (held > 0) & (held < 3) & (around > 0.02) & (around < 0.98)):
+        y, x = slice(j * f, (j + 1) * f), slice(i * f, (i + 1) * f)
+        c = sample_grid(coarse, (np.arange(i * f, (i + 1) * f) + 0.5) / f - 0.5, (np.arange(j * f, (j + 1) * f) + 0.5) / f - 0.5)
+        e = (fine[y, x] - c) * sign
+        lift[y, x] = np.abs(e - top) < np.abs(e)
+    fine -= lift.astype(np.float32) * above
+    # (the source blended the two over a pixel or three there: those are neither, and are taken from beside them)
+    much = lift > 0.5
+    side = _box(much.astype(np.float32), 3)
+    jj, ii = np.nonzero((side > 0.5) & (side < 48.5))
+    if len(jj):
+        pad = np.pad(fine, 3, mode="edge")
+        win = np.stack([pad[jj + a, ii + b] for a in range(7) for b in range(7)])
+        fine[jj, ii] = np.partition(win, 24, axis=0)[24]
+    return int(much.sum())
+
+
 # The 7 x 7 border around a texel: everything exactly three texels away.
 _RING = [(dj, di) for dj in range(-3, 4) for di in range(-3, 4) if max(abs(dj), abs(di)) == 3]
 SUSPECT_MAX_ZOOM = 10      # the tile pyramid's coarse zooms carry a few badly filled voids the finer ones don't
@@ -174,6 +306,170 @@ def suspects(a: np.ndarray, limit: int = SUSPECT_LIMIT) -> list[tuple[int, int]]
     bad = (off > np.maximum(150.0, 6.0 * (q3 - q1))) & ((v > ring.max(axis=1)) | (v < ring.min(axis=1)))
     order = np.argsort(-np.where(bad, off, -1.0))[: min(limit, int(bad.sum()))]
     return [(int(jj[k]), int(ii[k])) for k in order]
+
+
+# A needle the source left standing: how far above (or below) everything round it a texel may be, for the distance to
+# that ring in kilometres. Steeper than about 67 degrees on every side is no mountain at these scales (Devils Tower
+# stands 120 m over the ground 90 m away, El Capitan's rim 0).
+NEEDLES = ((3, 2.4), (6, 2.15), (12, 1.75))
+
+
+def despike(a: np.ndarray, cell_km: float) -> int:
+    """Levels needles and pits that no finer zoom would cure (Lake Kawaguchi has a tower 560 m high in it, Lake Atitlan
+    one of seven kilometres), in place: what stands above its ring by too much is filled in from the ring."""
+    n, fixed = a.shape[0], 0
+    for r, slope in NEEDLES * 2:                     # (twice: they come in clumps)
+        lim = 1000.0 * cell_km * r * slope
+        ang = np.linspace(0, 2 * math.pi, 16, endpoint=False)
+        ring = [(int(round(r * math.sin(t))), int(round(r * math.cos(t)))) for t in ang]
+        pad = np.pad(a, r, mode="edge")
+        hi = np.full_like(a, -np.inf)
+        lo = np.full_like(a, np.inf)
+        for dj, di in ring:
+            w = pad[r + dj:r + dj + n, r + di:r + di + n]
+            np.maximum(hi, w, out=hi)
+            np.minimum(lo, w, out=lo)
+        jj, ii = np.nonzero((a - hi > lim) | (lo - a > lim))
+        for j, i in zip(jj[:200], ii[:200]):
+            j0, j1, i0, i1 = max(0, j - r), min(n, j + r + 1), max(0, i - r), min(n, i + r + 1)
+            around = np.array([a[min(n - 1, max(0, j + dj)), min(n - 1, max(0, i + di))] for dj, di in ring])
+            level = float(np.median(around))
+            win = a[j0:j1, i0:i1]
+            y, x = np.ogrid[j0 - j:j1 - j, i0 - i:i1 - i]
+            keep = y * y + x * x < r * r
+            far = np.abs(win - level) > max(40.0, float(around.max() - around.min()))
+            win[keep & far] = level
+            fixed += 1
+    return fixed
+
+
+def label(mask: np.ndarray) -> np.ndarray:
+    """Which patch of a mask each cell belongs to (neighbours up, down, left and right; 0 outside it)."""
+    h, w = mask.shape
+    d = np.diff(np.pad(mask, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    rows, starts = np.nonzero(d == 1)
+    ends = np.nonzero(d == -1)[1]                    # (in the same order: rows, then along each)
+    parent = list(range(len(rows)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    first = np.searchsorted(rows, np.arange(h + 1)).tolist()
+    st, en = starts.tolist(), ends.tolist()
+    for r in range(1, h):
+        a, a1, b, b1 = first[r - 1], first[r], first[r], first[r + 1]
+        while a < a1 and b < b1:
+            if en[a] <= st[b]:
+                a += 1
+            elif en[b] <= st[a]:
+                b += 1
+            else:
+                x, y = root(a), root(b)
+                if x != y:
+                    parent[max(x, y)] = min(x, y)
+                if en[a] < en[b]:
+                    a += 1
+                else:
+                    b += 1
+    ids = np.array([root(i) + 1 for i in range(len(parent))], np.int32)
+    flat = np.zeros(h * w + 1, np.int32)
+    lo, hi = rows * w + starts, rows * w + ends
+    flat[lo] += ids
+    np.subtract.at(flat, hi, ids)
+    return np.cumsum(flat[:-1], dtype=np.int32).reshape(h, w)
+
+
+def level_water(a: np.ndarray, water: np.ndarray, sea: np.ndarray | None = None, broad: float = 0.3, block: int = 24,
+                off: float = 2.0, climb: float = 9.0, tide: float = 20.0) -> tuple[int, np.ndarray]:
+    """Lays the lakes and the sea level, in place. The source has hills in them where radar saw nothing, and under a
+    cliff its slope runs out over the water.
+
+    A body of water is gone through block by block. Where most of a block lies level, that is its level; the others take
+    theirs from the block beside them, unless they go on downhill, or up as gently as a river does. Every cell is put
+    on the nearest of the levels round it, so a waterfall or a dam keeps both of its own. Water that reaches the sea is
+    at sea level, and a river too narrow to have a level (less than ``broad`` of the land round it) is left as it was measured.
+    ``sea`` says where a coarser grid round this one found the sea, ``tide`` how far off its level it may be drawn. Returns how many cells were moved, and where this grid has the sea."""
+    n = a.shape[0]
+    mask = water >= 0.5
+    is_sea = np.zeros(a.shape, bool)
+    if not mask.any():
+        return 0, is_sea
+    lab = label(mask)
+    jj, ii = np.nonzero(mask)
+    z, body = a[jj, ii], lab[jj, ii].astype(np.int64)
+    m = (n + block - 1) // block
+    key = body * (m * m) + (jj // block) * m + ii // block
+    order = np.lexsort((z, key))
+    k, zs = key[order], z[order]
+    start = np.nonzero(np.r_[True, k[1:] != k[:-1]])[0]
+    count = np.diff(np.r_[start, len(k)])
+    low, mid = zs[start + (count * 0.12).astype(int)], zs[start + count // 2]
+    near = np.abs(zs - np.repeat(low, count)) <= 1.5
+    plain = np.add.reduceat(near.astype(np.int64), start)
+    flat = np.add.reduceat(np.where(near, zs, 0.0).astype(np.float64), start) / plain
+    ids = k[start]
+    at = {int(q): i for i, q in enumerate(ids)}
+    whose, r, c = ids // (m * m), ids % (m * m) // m, ids % m
+    beside = np.full((len(ids), 9), -1, np.int64)                    # the blocks round each, of the same water
+    for q in range(9):
+        r1, c1 = r + q // 3 - 1, c + q % 3 - 1
+        ok = (r1 >= 0) & (r1 < m) & (c1 >= 0) & (c1 < m)
+        beside[ok, q] = [at.get(int(w), -1) for w in whose[ok] * (m * m) + r1[ok] * m + c1[ok]]
+    has = beside >= 0
+    wide = np.where(has, count[beside], 0).sum(axis=1) >= broad * block * block * has.sum(axis=1).clip(4)
+
+    # which bodies are the sea
+    top = int(body.max()) + 1
+    cells = np.bincount(body, minlength=top)
+    zero = np.bincount(body, weights=np.abs(z) <= 1.0, minlength=top)
+    salt = zero >= np.maximum(0.03 * cells, min(300, 0.5 * n))
+    if sea is not None:
+        salt |= np.bincount(body, weights=sea[jj, ii], minlength=top) >= 0.3 * cells
+    level = np.full(len(ids), np.nan, np.float64)
+    sure = (plain >= 0.4 * count) & (count >= 40) & wide
+    level[sure] = flat[sure]
+    salty = salt[whose] & wide & ((flat <= tide) | ~sure)
+    level[salty] = 0.0
+
+    # the blocks without one, each from the plainest beside it
+    heap = [(-int(plain[i]), i) for i in np.nonzero(~np.isnan(level))[0].tolist()]
+    heapq.heapify(heap)
+    seeds = iter(np.argsort(-plain, kind="stable").tolist())
+    while True:
+        while heap:
+            i = heapq.heappop(heap)[1]
+            for j in beside[i].tolist():
+                if j < 0 or not wide[j] or not np.isnan(level[j]):
+                    continue
+                if mid[j] < level[i] - off:                          # (it goes on downhill)
+                    level[j] = mid[j]
+                elif 0.0 <= low[j] - level[i] <= climb and plain[j] >= 0.25 * count[j]:
+                    level[j] = low[j]                                # (up, as a river does)
+                else:
+                    level[j] = level[i]
+                heapq.heappush(heap, (-int(plain[j]), j))
+        nxt = next((i for i in seeds if wide[i] and np.isnan(level[i])), None)
+        if nxt is None:
+            break
+        level[nxt] = low[nxt]
+        heap.append((-int(plain[nxt]), nxt))
+
+    # every cell of wide water on the nearest of the levels round it
+    group = np.empty(len(z), np.int64)
+    group[order] = np.repeat(np.arange(len(ids)), count)
+    todo = np.nonzero(wide[group] & (np.abs(z - level[group]) > np.where(salty[group], 0.0, off)))[0]
+    g = group[todo]
+    around = np.where(has, level[beside], np.nan)
+    around = np.where(np.isnan(around), np.inf, around)
+    pick = np.argmin(np.abs(z[todo, None] - around[g]), axis=1)
+    want = around[g, pick]
+    a[jj[todo], ii[todo]] = want
+    s = wide[group] & salt[body] & (a[jj, ii] <= 0.5)
+    is_sea[jj[s], ii[s]] = True
+    return len(todo), is_sea
 
 
 def _smoothstep(a: float, b: float, x):
@@ -356,6 +652,7 @@ class TerrainService:
         self.pool = pool
         self.source = source
         self.cap = cap_bytes
+        self.cover = None          # the land cover service, when there is one: it knows where the water is
         self._out: OrderedDict = OrderedDict()
         self._inflight: dict = {}
         self._build = asyncio.Semaphore(2)
@@ -432,10 +729,14 @@ class TerrainService:
 
     # -- building -------------------------------------------------------------
     def _patch_path(self, lat: float, lon: float, size: int) -> Path:
-        return self.root / "patch" / f"{lat:+08.3f}_{lon:+09.3f}_{size}.mmt"
+        return self.root / "patch" / f"{lat:+08.3f}_{lon:+09.3f}_{size}.mm2"
 
     def _tile_path(self, z: int, x: int, y: int) -> Path:
         return self.root / "tiles" / str(z) / str(x) / f"{y}.tile"
+
+    def _made_path(self, z: int, x: int, y: int) -> Path:
+        """What a northern tile was made from, as its server said when it came."""
+        return self._tile_path(z, x, y).with_suffix(".from")
 
     async def _once(self, key, factory):
         task = self._inflight.get(key)
@@ -461,20 +762,46 @@ class TerrainService:
             plans = [plan_level(lat, lon, h, SIZES[-1], src) for h in HALF_KM]
             wanted = sorted({t for p in plans for t in p.tiles()})
             got = dict(zip(wanted, await asyncio.gather(*(self._tile(*t) for t in wanted))))
+            made = {t: _read_text(self._made_path(*t)) for t in wanted if _northern(*t)}
 
             def grids() -> list[np.ndarray]:
-                out = []
-                for p in plans:
-                    tp, n = src.tile_px, 1 << p.z
+                out, tp, above, under = [], src.tile_px, geoid(lat, lon), None
+                for p in reversed(plans):
+                    n = 1 << p.z
                     mosaic = np.empty((p.ny * tp, p.nx * tp), np.float32)
                     for j in range(p.ny):
                         for i in range(p.nx):
                             mosaic[j * tp:(j + 1) * tp, i * tp:(i + 1) * tp] = got[(p.z, (p.tx0 + i) % n, p.ty0 + j)]
+                    if under is not None and above and 0 < p.z - under[0].z <= 4:
+                        q, big = under
+                        f = 1 << (p.z - q.z)
+                        j0, i0, r = p.ty0 * tp // f - q.ty0 * tp, p.tx0 * tp // f - q.tx0 * tp, tp // f
+                        part = big[max(0, j0):j0 + p.ny * r, max(0, i0):i0 + p.nx * r]
+                        held = np.array([_holds(made.get(t) or "") for t in p.tiles()]).reshape(p.ny, p.nx)
+                        if part.shape == (p.ny * r, p.nx * r):
+                            above_the_sea(mosaic, part, above, np.repeat(np.repeat(held, r, 0), r, 1), r)
+                    under = (p, mosaic)
                     out.append(resample(mosaic, p, size))
-                return out
+                return out[::-1]
 
             levels = await loop.run_in_executor(self.pool, grids)
             fixed = await self._repair(levels, plans, lat, lon)
+            water = await self._water(lat, lon)
+
+            def mend() -> int:
+                k = sum(despike(a, 2.0 * h / size) for a, h in zip(levels, HALF_KM))
+                sea, inner = None, int(HALF_KM[1] // HALF_KM[0])
+                for q in reversed(range(len(levels) if water else 0)):
+                    a, w = levels[q], water[q]
+                    np.maximum(a, H_MIN, out=a)
+                    if sea is not None:              # (the middle of the grid round this one, at this one's scale)
+                        c = size // 2 - size // (2 * inner)
+                        sea = np.repeat(np.repeat(sea[c:size - c, c:size - c], inner, 0), inner, 1)
+                    _, sea = level_water(a, np.repeat(np.repeat(w, size // w.shape[0], 0), size // w.shape[0], 1), sea,
+                                         broad=0.3 if q == 0 else 0.12, tide=45.0 if lat > 55.0 else 20.0)
+                return k
+
+            fixed += await loop.run_in_executor(self.pool, mend)
 
             def finish() -> bytes:
                 nested, base = nest(levels)
@@ -488,6 +815,19 @@ class TerrainService:
             log.info("terrain patch %.3f,%.3f (%d px): %d tiles, %.0f kB, %.1f s%s", lat, lon, size, len(wanted),
                      len(blob) / 1e3, time.time() - t0, f", {fixed} bad texels repaired" if fixed else "")
             return blob
+
+    async def _water(self, lat: float, lon: float) -> list[np.ndarray] | None:
+        """How much of each cell is water, for the three grids (from the land cover, whose squares are the same ones)."""
+        if self.cover is None:
+            return None
+        try:
+            from .landcover import HALF_KM as REACH, WATER, unpack as open_cover
+
+            head, maps = open_cover(await self.cover.patch(lat, lon))
+        except (NotAvailable, FetchError) as exc:
+            log.info("terrain %.3f,%.3f: no land cover to level the water by (%s)", lat, lon, exc)
+            return None
+        return None if head.get("off") else [maps[REACH.index(h)][WATER].astype(np.float32) / 255.0 for h in HALF_KM]
 
     async def _repair(self, levels: list[np.ndarray], plans: list[LevelPlan], lat: float, lon: float) -> int:
         """Check lone spikes and pits in the middle grid against a finer zoom, and mend the false ones.
@@ -535,8 +875,9 @@ class TerrainService:
         src = self.source
         path = self._tile_path(z, x, y)
         loop = asyncio.get_running_loop()
+        north = _northern(z, x, y)
         data = await loop.run_in_executor(None, _read_touch, path)
-        if data is not None:
+        if data is not None and not (north and _read_text(self._made_path(z, x, y)) is None):
             try:
                 elev = await loop.run_in_executor(self.pool, decode_tile, data, src.tile_px)
                 self.stats["tile_cache_hits"] += 1
@@ -544,15 +885,31 @@ class TerrainService:
             except ValueError:
                 path.unlink(missing_ok=True)      # damaged on disk: fetch it again
         async with self._fetch:
-            data = await get_bytes(src.tile_url(z, x, y), retries=2, timeout=30.0)
+            heard: dict = {}
+            data = await get_bytes(src.tile_url(z, x, y), retries=2, timeout=30.0, heard=heard)
         try:
             elev = await loop.run_in_executor(self.pool, decode_tile, data or b"", src.tile_px)
         except ValueError as exc:
             raise FetchError(str(exc)) from exc
+        if north:
+            await loop.run_in_executor(None, _write_atomic, self._made_path(z, x, y),
+                                       heard.get("x-amz-meta-x-imagery-sources", "").encode()[:4000])
         self.stats["tiles_downloaded"] += 1
         self.stats["bytes_downloaded"] += len(data)
         await loop.run_in_executor(None, _write_atomic, path, data)
         return elev
+
+
+def _northern(z: int, x: int, y: int) -> bool:
+    """A tile that may be made from the ArcticDEM."""
+    return z >= 8 and math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / (1 << z))))) >= GEOID_FROM
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text("utf-8", "replace")
+    except OSError:
+        return None
 
 
 def _read_touch(path: Path) -> bytes | None:

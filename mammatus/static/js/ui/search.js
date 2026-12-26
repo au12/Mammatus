@@ -4,12 +4,13 @@
 import { h, debounce, onOutside } from "../util.js";
 import { icon } from "./icons.js";
 import { get } from "../api.js";
-import { MAPS, CLOUDS, WORDS, mapInfo } from "../know.js";
+import { MAPS, CLOUDS, MAMMATUS, WORDS, mapInfo, familyOf } from "../know.js";
 import { hasMap, swatchOf } from "./picker.js";
 import { TOPICS } from "./learn.js";
 
+const PLANETS = [["Moon", "The craters through a telescope", ["moon", "lunar"]], ["Venus", "Planet", ["evening star", "morning star", "planet"]], ["Mars", "Planet", ["red planet", "planet"]], ["Jupiter", "Planet, with its four moons", ["planet"]], ["Saturn", "Planet, with its rings", ["planet", "rings"]], ["Mercury", "Planet", ["planet"]], ["Space station", "When it passes over you", ["iss", "satellite", "nasa"]], ["Aurora", "If it glows over you tonight", ["northern lights", "southern lights", "aurora borealis", "aurora australis"]]];
 const norm = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
-const SETTINGS = [["units", "Units", "Fahrenheit, inches, miles"], ["time", "Time zone", "The clock Mammatus shows"], ["map", "Map settings", "Transitions, strength of the colors"], ["alerts", "Notifications", "Tell my phone about weather"], ["account", "Account and security", "Password, two-step sign-in"], ["help", "Help and tour", "Show me around, keyboard shortcuts"]];
+const SETTINGS = [["units", "Units", "Fahrenheit, inches, miles"], ["map", "Map settings", "Transitions, strength of the colors"], ["alerts", "Notifications", "Tell my phone about weather"], ["account", "Account and security", "Password, two-step sign-in"], ["help", "Help and tour", "Show me around, keyboard shortcuts"]];
 
 export class Search {
   constructor(app) {
@@ -37,13 +38,26 @@ export class Search {
   open(mode = {}) {
     this.mode = mode;
     const only = mode.sky || mode.forecast || mode.then;
-    this.input.placeholder = mode.sky ? "Whose sky?" : only ? "Which place?" : "Places, maps, clouds, words…";
+    this.input.placeholder = mode.sky ? "Whose sky?" : only ? "Which place?" : "Places, maps, clouds, stars, words…";
     this.el.classList.add("open");
     this.input.value = "";
     this.query();
     setTimeout(() => this.input.focus(), 30);
+    if (!only) this.heavens();
     this.off?.();
     this.off = onOutside(this.el, () => this.close());
+  }
+
+  // the names in the sky: the stars, the showpieces and the constellations come with the first search
+  async heavens() {
+    if (this._sky) return;
+    this._sky = [];
+    try {
+      const [a, b, c] = await Promise.all([import("../sky/starnames.js"), import("../sky/deep.js"), fetch("/data/constellations.json").then((r) => r.json())]);
+      const deep = new Set(b.SHOW.map((q) => q.name));
+      this._sky = [...b.SHOW.map((q) => [q.name, q.say, ["nebula", "galaxy", "cluster"].filter((w) => q.name.toLowerCase().includes(w))]), ...a.STARS.filter((q) => !deep.has(q[0])).map((q) => [q[0], `Star. ${q[4]}`, ["star"]]), ...c.names.map(([n, en]) => [n, `Constellation${en && en !== n ? `, the ${en}` : ""}`, ["constellation", en]])];
+      if (this.isOpen() && this.input.value.trim()) this.query();
+    } catch { this._sky = null; }
   }
 
   close() { this.el.classList.remove("open"); this.off?.(); this.off = null; this.input.blur(); }
@@ -55,9 +69,9 @@ export class Search {
     this.items = [];
     this.sel = 0;
     if (!q) {
+      for (const [i, p] of app.points.slice(0, 8).entries()) this.items.push({ kind: i ? "saved" : "home", name: p.name, sub: i ? "One of your places" : "Home", lat: p.lat, lon: p.lon, elev: p.elev });
       this.items.push({ kind: "here", name: "Where I am", sub: "Ask this device for its location" });
-      for (const p of app.points.slice(0, 8)) this.items.push({ kind: "saved", name: p.name, sub: "One of your places", lat: p.lat, lon: p.lon, elev: p.elev });
-      if (!only) for (const r of app.catalog.regions) this.items.push({ kind: "region", name: r.name, sub: "Show this region", bbox: r.bbox });
+      if (!only && app.skies.on) this.items.push({ kind: "die", name: "Surprise me", sub: "To a sky worth seeing, somewhere on Earth" });
       this.paint();
       return;
     }
@@ -67,7 +81,7 @@ export class Search {
       if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) this.items.push({ kind: "coord", name: `${lat.toFixed(4)}, ${lon.toFixed(4)}`, sub: "Coordinates", lat, lon });
     }
     const nq = norm(q);
-    for (const p of app.points) if (norm(p.name).includes(nq)) this.items.push({ kind: "saved", name: p.name, sub: "One of your places", lat: p.lat, lon: p.lon, elev: p.elev });
+    for (const [i, p] of app.points.entries()) if (norm(p.name).includes(nq)) this.items.push({ kind: i ? "saved" : "home", name: p.name, sub: i ? "One of your places" : "Home", lat: p.lat, lon: p.lon, elev: p.elev });
     if (!only) this.items.push(...this.things(nq));
     if (!only) for (const r of app.catalog.regions) if (norm(r.name).includes(nq)) this.items.push({ kind: "region", name: r.name, sub: "Show this region", bbox: r.bbox });
     const local = [];
@@ -93,12 +107,18 @@ export class Search {
       return n.startsWith(nq) ? 0 : words(n) ? 1 : rest.flat().some((r) => r && (norm(r).startsWith(nq) || words(r))) ? 2 : 3;
     };
     const add = (r, it) => { if (r < 3) out.push([r, it]); };
+    const kin = new Map();                      // (of maps that are near-twins only the one that fits best is offered)
     for (const k of [...Object.keys(MAPS), ...app.catalog.satellite.map((s) => `sat:${s.id}`)]) {
       if (!hasMap(app, k)) continue;
       const i = k.startsWith("sat:") ? mapInfo({ type: "sat", product: k.slice(4) }, app.catalog) : MAPS[k];
-      add(rank(i.name, i.pro, i.short), { kind: "map", name: i.name, sub: `Map · ${i.short}`, key: k });
+      const r = rank(i.name, i.also, i.short), fam = familyOf(k), it = { kind: "map", name: i.name, sub: `Map · ${i.short}`, key: k };
+      if (!fam) add(r, it);
+      else if (r < (kin.get(fam)?.[0] ?? 3)) kin.set(fam, [r, it]);
     }
-    for (const [g, c] of Object.entries(CLOUDS)) add(rank(c.name, c.nick), { kind: "learn", name: c.name, sub: `Cloud · ${c.nick}`, page: `cloud:${g}` });
+    for (const [r, it] of kin.values()) add(r, it);
+    for (const [n, d, also] of [...PLANETS, ...(this._sky || [])]) if (n !== "Aurora" || hasMap(app, "aurora")) add(rank(n, also), { kind: "up", name: n, sub: `In the Sky · ${d}` });
+    if (app.skies.on) add(rank("Surprise me", "random sky"), { kind: "die", name: "Surprise me", sub: "To a sky worth seeing, somewhere on Earth" });
+    for (const [g, c] of [...Object.entries(CLOUDS), ["mammatus", MAMMATUS]]) add(rank(c.name, c.also, c.like), { kind: "learn", name: c.name, sub: `Cloud · ${c.like}`, page: `cloud:${g}` });
     for (const t of TOPICS) add(rank(t.title, t.also), { kind: "learn", name: t.title, sub: `Learn · ${t.sub}`, page: t.id });
     for (const [w, d] of WORDS) add(rank(w), { kind: "word", name: w, sub: d, page: "words" });
     for (const [id, n, d] of SETTINGS) add(rank(n, d), { kind: "setting", name: n, sub: `Settings · ${d}`, page: id });
@@ -120,9 +140,9 @@ export class Search {
   }
 
   paint() {
-    const ic = { here: "locate", saved: "starFill", region: "map", coord: "pin", city: "pin", geo: "pin", learn: "book", word: "book", setting: "settings", map: "layers" };
+    const ic = { here: "locate", saved: "starFill", home: "house", die: "die", up: "constellation", region: "map", coord: "pin", city: "pin", geo: "pin", learn: "book", word: "book", setting: "settings", map: "layers" };
     this.results.replaceChildren(...this.items.map((it, i) => h("button", { class: `sres${i === this.sel ? " sel" : ""}`, role: "option", "aria-selected": String(i === this.sel), onclick: () => this.pick(it), onmousemove: () => { if (this.sel !== i) { this.sel = i; [...this.results.children].forEach((b, k) => b.classList.toggle("sel", k === i)); } } },
-      it.kind === "map" ? h("span", { class: "ic", style: { background: swatchOf(this.app, it.key) } }) : h("span", { class: `ic ${it.kind}`, html: icon(ic[it.kind], 16) }),
+      it.kind === "map" ? h("span", { class: "ic", style: { background: swatchOf(this.app, it.key) } }) : h("span", { class: `ic is-${it.kind}`, html: icon(ic[it.kind], 16) }),
       h("span", { class: "tx" }, h("b", {}, it.name), h("small", {}, it.sub)))));
     if (!this.items.length && this.input.value.trim()) this.results.replaceChildren(h("div", { class: "empty" }, "Nothing by that name yet…"));
   }
@@ -130,6 +150,8 @@ export class Search {
   pick(it) {
     const app = this.app, mode = this.mode;
     this.close();
+    if (it.kind === "die") { app.surprise(); return; }
+    if (it.kind === "up") { app.lookUp(it.name); return; }
     if (it.kind === "map") { app.leaveSky(); app.showMap(it.key); return; }
     if (it.kind === "learn" || it.kind === "word") { app.learn.open(it.page, it.kind === "word" ? it.name : null); return; }
     if (it.kind === "setting") { app.openSettings(it.page); return; }

@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -134,6 +134,28 @@ MIGRATIONS: dict[int, str] = {
         last_ok_at INTEGER,
         last_error TEXT
     );
+    """,
+    3: """
+    CREATE TABLE IF NOT EXISTS reminders (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        key TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        url TEXT,
+        created_at INTEGER NOT NULL,
+        UNIQUE (user_id, key)
+    );
+    CREATE INDEX IF NOT EXISTS reminders_at ON reminders(at);
+    CREATE TABLE IF NOT EXISTS postcards (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        info TEXT NOT NULL DEFAULT '{}',
+        bytes INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS postcards_user ON postcards(user_id, created_at);
     """,
 }
 

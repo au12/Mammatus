@@ -19,8 +19,9 @@ export class Sounding {
 
   destroy() { this.ro.disconnect(); }
 
-  set(data, targetTime) {
+  set(data, targetTime, tz = null) {
     this.data = data;
+    this.tz = tz;
     const times = data.time.map((t) => t * 1000);
     let best = 0, bd = Infinity;
     times.forEach((t, i) => { const d = Math.abs(t - targetTime); if (d < bd) { bd = d; best = i; } });
@@ -37,8 +38,8 @@ export class Sounding {
     // time scrubber
     const times = d.time.map((t) => t * 1000);
     const slider = h("input", { type: "range", min: 0, max: times.length - 1, value: this.ti, step: 1, style: { width: "100%", accentColor: "#c3a8ff" }, "aria-label": "Sounding time" });
-    const tl = h("b", { class: "num" }, when(new Date(times[this.ti])));
-    slider.addEventListener("input", () => { this.ti = +slider.value; tl.textContent = when(new Date(times[this.ti])); this.redrawSoon(); });
+    const tl = h("b", { class: "num" }, when(new Date(times[this.ti]), this.tz));
+    slider.addEventListener("input", () => { this.ti = +slider.value; tl.textContent = when(new Date(times[this.ti]), this.tz); this.redrawSoon(); });
     const pseg = h("div", { class: "seg" }, ...[["sb", "Surface"], ["ml", "Mixed"], ["mu", "Most unst."]].map(([k, l]) =>
       h("button", { class: this.parcel === k ? "sel" : "", onclick: () => { this.parcel = k; this.app.savePref("parcel", k); this.draw(); } }, l)));
     this.el.append(h("div", { class: "row", style: { justifyContent: "space-between", marginBottom: "6px" } }, tl, pseg), slider);

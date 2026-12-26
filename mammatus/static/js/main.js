@@ -1,5 +1,5 @@
 // Mammatus app bootstrap and glue.
-import { h, $, clamp, isMobile, isTouch, debounce, throttle, hashParams, setHash, haversineKm, onOutside } from "./util.js";
+import { h, $, clamp, isMobile, isTouch, debounce, throttle, hashParams, setHash, haversineKm, onOutside, fmtLatLon } from "./util.js";
 import * as API from "./api.js";
 import { Renderer } from "./engine/renderer.js";
 import { BASEMAPS } from "./engine/tiles.js";
@@ -7,20 +7,22 @@ import { Controls } from "./engine/controls.js";
 import { decodeBoundaries, decodeStars } from "./data/basemap.js";
 import { loadMilkyWay, withFaintStars } from "./milkyway.js";
 import { loadImage } from "./engine/gl.js";
-import { Layers, bestSteps } from "./layers.js";
+import { Layers, bestSteps, cmapOf } from "./layers.js";
 import { setUnits, fmt, compass, toDisplay, label } from "./units.js";
-import { setTimeZone, runLabel } from "./time.js";
+import { runLabel, zoneOf, solarElevation } from "./time.js";
+import { forecastFor, nowIndex, codeWords } from "./forecast.js";
+import { wxArt } from "./art.js";
 import { icon } from "./ui/icons.js";
 import { logoSVG } from "./ui/logo.js";
 import { authFlow } from "./ui/auth.js";
-import { Picker, quickMaps, keyOf, nameOf, hasMap, swatchOf, MODEL_WORDS } from "./ui/picker.js";
+import { Picker, quickMaps, keyOf, nameOf, hasMap, kinOf, liveOf, swatchOf, MODEL_WORDS } from "./ui/picker.js";
 import { Timeline } from "./ui/timeline.js";
 import { Legend } from "./ui/legend.js";
 import { Drawer } from "./ui/drawer.js";
 import { PointCard } from "./ui/pointcard.js";
 import { Search } from "./ui/search.js";
 import { Learn } from "./ui/learn.js";
-import { welcome, tour, NEWS } from "./ui/welcome.js";
+import { welcome, NEWS } from "./ui/welcome.js";
 import { promptDialog } from "./ui/modal.js";
 import { toast, toastError } from "./ui/toast.js";
 import { inWords, mapInfo } from "./know.js";
@@ -29,7 +31,8 @@ import { Lightning } from "./lightning.js";
 import { Fronts } from "./fronts.js";
 import * as pwa from "./pwa.js";
 import { sanitizePrefs } from "./prefs.js";
-import { LazySky } from "./sky/lazy.js";
+import { LazySky, zoomFrom } from "./sky/lazy.js";
+import { Skies, country } from "./skies.js";
 
 const BASEMAP_CHOICES = [
   ["esri", "Satellite", BASEMAPS.esri.note],
@@ -58,6 +61,7 @@ class App {
     this.playing = false;
     this.at = "map";          // which of the four places is open
     this.unread = 0;
+    this.skies = new Skies(this);
   }
 
   // ------------------------------------------------------------------ boot
@@ -81,7 +85,6 @@ class App {
     this.catalog = catalog;
     this.runs = sortRuns(runs.runs);
     this.points = points;
-    setTimeZone(this.prefs.tz || catalog.tz);
     await r.loadEarth(!lowPower);
     const [bnd, stars, cities] = await assetsP;
     const catalogStars = decodeStars(stars);
@@ -124,7 +127,9 @@ class App {
     pwa.register(() => toast("Mammatus was updated", { body: "Reload to use the new version.", ms: 0, action: { label: "Reload", fn: () => location.reload() } }));
     pwa.onMessage((m) => { if (m?.type === "open") this.openUrl(m.url); });
     pwa.resync();
-    if (this.prefs.seen !== NEWS && !["sky", "point", "go"].some((k) => deepLink.has(k))) setTimeout(() => { if (this.at === "map") welcome(this); }, 1500);
+    this.railWeather();
+    setInterval(() => { if (!document.hidden) this.railWeather(); }, 10 * 60000);
+    if (this.prefs.seen !== NEWS && !["sky", "point", "go"].some((k) => deepLink.has(k))) setTimeout(() => { if (this.at === "map" && !this._skyAsked) welcome(this); }, 1500);
     API.get("/notifications?limit=50").then((n) => this.setUnread(n.filter((x) => !x.read).length)).catch(() => {});
   }
 
@@ -176,7 +181,7 @@ class App {
       const f = hp.get("f") != null ? Number(hp.get("f")) : null;
       if (run) return { source: { type: "model", model: m, run, product: productFor(m, hp.get("p")), pinned: hp.get("r") === run && run !== pickRun(m) }, fhr: Number.isInteger(f) ? f : null };
     }
-    if (last?.type === "radar") return { source: { type: "radar" } };
+    if (last?.type === "radar" || last?.type === "aurora") return { source: { type: last.type } };
     if (last?.type === "sat" && this.catalog.satellite.some((x) => x.id === last.product)) return { source: last };
     // (a view saved before there was a best forecast starts using it; a model picked since then stays picked)
     if (!last || last.best !== false) { const src = best(last?.product || "t2m"); if (src) return { source: src }; }
@@ -202,10 +207,13 @@ class App {
     // the top: search, the quick maps, what is drawn on the map, the inbox
     this.bell = h("button", { class: "iconbtn panel bell", "aria-label": "Inbox", title: "Inbox", html: icon("bell", 20), onclick: () => (this.drawer.isOpen() && this.drawer.tab === "inbox" ? this.drawer.close() : this.drawer.open("inbox")) });
     const optBtn = h("button", { class: "iconbtn panel opts", "aria-label": "What to draw on the map", title: "What to draw on the map", "aria-haspopup": "dialog", html: icon("sliders", 20) });
-    this.chips = h("div", { class: "chips", role: "group", "aria-label": "Maps" });
+    this.chips = h("div", { class: "chips", role: "group", "aria-label": "Quick maps" });
+    this.chips.addEventListener("scroll", () => this.chips.classList.toggle("moved", this.chips.scrollLeft > 4), { passive: true });
+    this.allName = h("small", {});
+    this.allBtn = h("button", { class: "mapchip all", "aria-haspopup": "dialog", "aria-expanded": "false", title: "All maps (L)", onclick: () => this.picker.toggle() }, h("span", { class: "ic", html: icon("layers", 17) }), h("span", {}, "All maps"), this.allName);
     ui.append(h("header", { class: "topbar" },
       h("button", { class: "searchbox panel", title: "Search ( / )", onclick: () => this.search.open() }, h("span", { html: icon("search", 18) }), h("span", { class: "ph" }, "Search places and more"), h("span", { class: "kbd" }, "/")),
-      this.chips, h("div", { class: "tb-end" }, optBtn, this.bell)), this.rail);
+      h("div", { class: "maprow" }, this.allBtn, this.chips), h("div", { class: "tb-end" }, optBtn, this.bell)), this.rail);
     this.picker = new Picker(this);
     this.search = new Search(this);
     this.learn = new Learn(this);
@@ -228,6 +236,7 @@ class App {
     document.body.append(this.loadbar);
     this.renderPlace();
     this.bindDock();
+    this.bindBack();
   }
 
   railWidth() { return this.mobile() ? 0 : this.rail?.offsetWidth || 0; }
@@ -242,21 +251,59 @@ class App {
 
   // go to one of them
   go(id) {
+    const was = this.at;
     this.search.close();
     this.picker.toggle(false);
     if (id !== "learn") this.learn.close();
     if (id !== "forecast" && id !== "map" ? false : id === "map" && this.drawer.isOpen()) this.drawer.close();
     if (id === "map") this.leaveSky();
     else if (id === "forecast") { if (this.at !== "forecast" || !this.drawer.isOpen()) this.openForecast(); }
-    else if (id === "sky") { if (this.drawer.isOpen()) this.drawer.close(); if (!this.sky?.isOpen) this.openSky(this.homePlace()); }
+    else if (id === "sky") {
+      if (this.drawer.isOpen()) this.drawer.close();
+      if (!this.sky?.isOpen) this.openSky(this.homePlace());
+      else if (was === "sky") this.sky.goHome?.();         // (pressed again on a trip: back to your own sky)
+    }
     else if (id === "learn") { if (this.learn.isOpen()) this.learn.open("home"); else this.learn.open(); }
     this.renderPlace();
   }
   leaveSky() { if (this.sky?.isOpen && !this.sky.leaving) { this.stayQuiet = true; this.sky.exit(); setTimeout(() => { this.stayQuiet = false; }, 1300); } }
   onSky() { this.renderPlace(); this.dock?.(); }
-  onLearn() { document.body.classList.toggle("learn-open", this.learn.isOpen()); this.renderPlace(); }
+  onLearn() { if (this.learn.isOpen()) this._where?.told?.(); document.body.classList.toggle("learn-open", this.learn.isOpen()); this.renderPlace(); }
+
+  // the country (or the state) a place lies in, for the small line under its name
+  landOf(p) {
+    const c = this.nearestCity(p.lat, p.lon, 160);
+    if (!c) return fmtLatLon(p.lat, p.lon);
+    return c.cc === "US" || c.cc === "CA" || c.cc === "AU" ? c.adm || country(c.cc) : country(c.cc) || fmtLatLon(p.lat, p.lon);
+  }
+  // does this device get notices when the app is closed? (null: nobody can say)
+  async pushOn() { try { return pwa.pushSupport().ok ? !!(await pwa.currentSubscription()) : false; } catch { return null; } }
+  // Good skies: a nudge before an evening worth going outside for. Offered where the wish arises, after a good outlook,
+  // to people who don't have it, and no more than a few times.
+  async loadGoodSkies() { try { this.goodSkies = (await API.get("/rules", { quiet: true })).find((r) => r.kind === "good_skies") || null; } catch { this.goodSkies = undefined; } }
+  offerGoodSkies(p) {
+    if (this.goodSkies !== null || (this.prefs.skiesAsked || 0) >= 5) return null;
+    this.savePref("skiesAsked", (this.prefs.skiesAsked || 0) + 1);
+    return { label: "Tell me about evenings like this", fn: () => this.goodSkiesOn(this.savedPoint(p) || this.points[0] || p) };
+  }
+  // switches it on (or off, or changes what counts) for one of your places; resolves with the rule
+  async goodSkiesOn(home, { quiet = false, rule = this.goodSkies, enabled = true, params = null } = {}) {
+    let p = home.id ? home : this.savedPoint(home);
+    if (!p) { await this.keepPlace(home); p = this.savedPoint(home) || this.points[0]; }
+    if (!p) return null;
+    const body = { kind: "good_skies", pointId: p.id, params: { sunset: true, dark: true, aurora: true, ...rule?.params, ...params, tz: zoneOf(p) || rule?.params?.tz || Intl.DateTimeFormat().resolvedOptions().timeZone }, enabled };
+    if (rule) await API.put(`/rules/${rule.id}`, body); else await API.post("/rules", body);
+    await this.loadGoodSkies();
+    if (!quiet) toast(`You'll hear about good skies at ${p.name}`, { type: "ok", body: (await this.pushOn()) ? "A colorful sunset, a clear dark night, the aurora. At most one a day." : "At most one a day. Turn on notifications on this device to get them when Mammatus is closed.", action: { label: "Choose which", fn: () => this.openSettings("notifications") }, ms: 9000 });
+    return this.goodSkies;
+  }
+
+  // for whatever needs a place before it can go on: pick one, it is kept, and on it goes
+  choosePlace(then) { this.search.open({ then: async (p) => { await this.keepPlace(p); then?.(p); } }); }
 
   // the place everything is about when nobody has said: the one picked last, else your first, else what the map shows
+  // your own place, if you have one
+  realHome() { const p = this.selected || this.points[0]; return p ? { ...p } : null; }
   homePlace() {
     const cam = this.renderer.camera;
     if (this.selected) return this.selected;
@@ -272,25 +319,46 @@ class App {
     this.drawer.open(tab, p || undefined);
     this.renderPlace();
   }
-  startTour() { setTimeout(() => tour(this), this.sky?.isOpen ? 1200 : 150); }
-
-  // the quick maps along the top; a map that isn't one of them joins the row while it is on show
-  renderChips() {
-    const cur = keyOf(this.state.source), keys = quickMaps(this);
-    if (cur && !keys.includes(cur) && hasMap(this, cur)) keys.unshift(cur);
-    const chip = (k) => h("button", { class: `mapchip${k === cur ? " sel" : ""}`, "data-key": k, title: mapInfo(k === "radar" ? { type: "radar" } : k.startsWith("sat:") ? { type: "sat", product: k.slice(4) } : { type: "model", product: k }, this.catalog)?.short, "aria-pressed": String(k === cur), onclick: () => this.showMap(k) },
-      h("i", { class: "sw", style: { background: swatchOf(this, k) } }), h("span", {}, nameOf(this, k)));
-    const left = this.chips.scrollLeft;
-    this.chips.replaceChildren(h("button", { class: "mapchip all", "aria-haspopup": "dialog", "aria-expanded": String(this.picker.isOpen()), title: "All maps (L)", onclick: () => this.picker.toggle() }, h("span", { class: "ic", html: icon("layers", 17) }), h("span", {}, "All maps")), ...keys.map(chip));
-    this.chips.scrollLeft = left;
-    const on = this.chips.querySelector(".mapchip.sel");
-    if (on) { const a = on.offsetLeft - this.chips.offsetLeft; if (a < left + 60 || a + on.offsetWidth > left + this.chips.clientWidth - 20) this.chips.scrollTo({ left: Math.max(0, a - 110), behavior: "smooth" }); }
+  get news() { return NEWS; }
+  async startTour(from = 0) {
+    this.learn.close();
+    try { (await import("./ui/demo.js")).demo(this, from); } catch (err) { toastError(err, "Couldn't start the tour"); }
   }
 
-  // Show a map by its key: "radar", "sat:<id>" or a map's id. The forecast source stays what it was, while that has it.
+  // the quick maps along the top; a map that isn't one of them (nor a near-twin of one) joins the row while it is on show
+  renderChips() {
+    const cur = keyOf(this.state.source), keys = quickMaps(this), seat = cur && (keys.includes(cur) ? cur : keys.find((k) => kinOf(this, k).includes(cur)));
+    if (cur && !seat && hasMap(this, cur)) keys.unshift(cur);
+    const chip = (k) => { const on = k === (seat || cur), show = on ? cur : k; return h("button", { class: `mapchip${on ? " sel" : ""}`, "data-key": k, title: mapInfo(liveOf(show) || { type: "model", product: show }, this.catalog)?.short, "aria-pressed": String(on), onclick: () => this.showMap(show) },
+      h("i", { class: "sw", style: { background: swatchOf(this, show) } }), h("span", {}, nameOf(this, show))); };
+    const left = this.chips.scrollLeft;
+    this.allName.textContent = cur ? nameOf(this, cur) : "";          // (seen where there is no room for the row)
+    this.chips.replaceChildren(...keys.map(chip));
+    this.chips.scrollLeft = left;
+    const on = this.chips.querySelector(".mapchip.sel");
+    if (on) { const a = on.offsetLeft - this.chips.offsetLeft; if (a < left + 10 || a + on.offsetWidth > left + this.chips.clientWidth - 20) this.chips.scrollTo({ left: Math.max(0, a - 40), behavior: "smooth" }); }
+  }
+
+  // the Forecast button wears the weather at your place: its picture and the temperature, now
+  async railWeather() {
+    const p = this.points[0], b = this.rail.querySelector('[data-id="forecast"]'), ic = b.querySelector(".ic");
+    const plain = () => { ic.innerHTML = icon(PLACES.find(([id]) => id === "forecast")[2], 23); b.classList.remove("wx"); b.removeAttribute("title"); };
+    if (!p) { plain(); return; }
+    try {
+      const f = await forecastFor(this, p), H = f.hourly, i = nowIndex(H);
+      if (this.points[0]?.id !== p.id) return;
+      if (H.temp[i] == null) { plain(); return; }
+      const night = solarElevation(new Date(), p.lat, p.lon) < -1, T = `${Math.round(toDisplay("temp", H.temp[i] + 273.15))}°`;
+      ic.replaceChildren(h("span", { html: wxArt(H.code[i], night, 25) }), h("b", { class: "num" }, T));
+      b.classList.add("wx");
+      b.title = `${p.name} now: ${T}, ${codeWords(H.code[i], night).toLowerCase()}`;
+    } catch { if (!b.classList.contains("wx")) plain(); }
+  }
+
+  // Show a map by its key: "radar", "aurora", "sat:<id>" or a map's id. The forecast source stays what it was, while that has it.
   showMap(key) {
-    if (key === "radar") return this.setSource({ type: "radar" });
-    if (key.startsWith("sat:")) return this.setSource({ type: "sat", product: key.slice(4) });
+    if (key === "aurora") this.overThePole();
+    if (liveOf(key)) return this.setSource(liveOf(key));
     const p = this.catalog.products.find((x) => x.id === key);
     if (!p) return Promise.resolve();
     const m = this.forecastModel(), s = this.state.source;
@@ -325,26 +393,54 @@ class App {
     if (best !== this.layers.index) this.showIndex(best);
   }
 
+  // Back closes whatever lies on top, one thing at a time, before it leaves. (The Sky keeps its own count of what there is
+  // to step out of; what opens over the Sky comes first.)
+  onTop() {
+    const m = [...document.querySelectorAll(".modal-back.open")].pop();
+    if (m) return () => m.querySelector(".mh .closex")?.click();
+    if (this.search.isOpen()) return () => this.search.close();
+    if (this.picker.isOpen()) return () => this.picker.toggle(false);
+    if (document.querySelector(".layersmenu.open")) return () => this._closeMenu?.();
+    if (this.learn.isOpen()) return () => this.learn.goBack();
+    if (this.drawer.isOpen()) return () => this.drawer.close();
+    if (this.card.el && this.at === "map") return () => this.card.close();
+    return null;
+  }
+  guard() { if (!this._guard && !this.sky?.isOpen && this.onTop()) { this._guard = true; history.pushState({ over: 1 }, ""); } }
+  bindBack() {
+    window.addEventListener("popstate", (e) => {
+      const close = this.onTop();
+      if (close) {
+        e.stopImmediatePropagation();
+        close();
+        const sky = this.sky?.isOpen;
+        history.pushState(sky ? { sky: 1 } : { over: 1 }, "");
+        if (!sky) this._guard = true;
+      } else if (this._guard && !this.sky?.isOpen) { this._guard = false; history.back(); }       // (nothing left to close: out it goes, as Back should)
+    });
+    // whatever opens is seen here: a class or a node on one of these few
+    const see = new MutationObserver(() => this.guard());
+    for (const el of [this.search.el, this.picker.el, this.learn.el, this.drawer.el, document.querySelector(".layersmenu")]) if (el) see.observe(el, { attributes: true, attributeFilter: ["class", "hidden"] });
+    see.observe(document.body, { childList: true, attributes: true, attributeFilter: ["class"] });
+  }
+
   // The legend, the point card and the map buttons sit above the timeline, and each of them changes height
   // (overlay rows, alert chips, larger controls on touch screens). Fixed offsets in the stylesheet let them
   // run into each other, so the heights are measured and handed to it:
-  //   --tl-h   the timeline
+  //   --tl-h   the timeline, or the Sky view's dock
   //   --mid-h  what a phone stacks on the timeline (the point card when one is open, else the legend) plus its gap
-  //   --place-h  the Sky view's place card, whose sentence about the clouds takes one line or four
   bindDock() {
     const root = document.documentElement.style;
     let raf = 0, last = "";
     const measure = () => {
       raf = 0;
-      const day = this.sky?.isOpen ? this.sky.dayEl?.offsetHeight : 0, tl = day || this.timeline.el.offsetHeight;
+      const day = this.sky?.isOpen ? this.sky.dockEl?.offsetHeight : 0, tl = day || this.timeline.el.offsetHeight;
       const mid = (this.card.el || this.legend.el).offsetHeight;   // (a hidden legend measures 0)
-      const place = (day && this.sky.titleEl?.offsetHeight) || 0;
-      const key = `${tl}|${mid}|${place}`;
+      const key = `${tl}|${mid}`;
       if (key === last || !tl) return;
       last = key;
       root.setProperty("--tl-h", `${tl}px`);
       root.setProperty("--mid-h", `${mid ? mid + 8 : 0}px`);
-      if (place) root.setProperty("--place-h", `${place}px`);
       if (day && this.sky) { this.sky.dirty = true; this.sky.kick?.(); }
     };
     this.dock = () => { if (!raf) raf = requestAnimationFrame(measure); };
@@ -409,6 +505,7 @@ class App {
         ...this.overlayRows().map((x) => row(...x)));
       if (pwa.canInstall() && !pwa.isStandalone()) menu.append(h("button", { class: "lrow", onclick: () => pwa.install() }, h("span", { html: icon("download", 18) }), h("span", { class: "tt" }, h("b", {}, "Install Mammatus"), h("small", {}, "Full screen, faster start, notifications"))));
     };
+    this._closeMenu = () => { menu.classList.remove("open"); this._offMenu?.(); };
     btn.addEventListener("click", () => {
       const open = !menu.classList.contains("open");
       if (open) {
@@ -483,40 +580,93 @@ class App {
     this.renderer.poke();
   }
 
-  // The sky over a place (the selected one, else yours). at: a time (s since 1970); moment: "set", "rise", "dark"
-  openSky(p = null, { at = null, moment = null } = {}) {
+  // far enough back to see the ring of the northern lights round the pole (or the southern one, from down there)
+  overThePole(lon = null) {
+    const cam = this.renderer.camera, south = (this.realHome()?.lat ?? cam.lat) < -8;
+    cam.flyTo({ lat: south ? -62 : 62, lon: lon ?? cam.lon, zoom: this.mobile() ? 1.75 : 2.35 });
+    this.renderer.poke();
+  }
+
+  // The sky over a place (the selected one, else yours). at: a time (s since 1970); moment: "set", "rise", "dark";
+  // heading, look, alt: which way to look, how far up, and from how high (km). thing: something to look at ("Jupiter")
+  openSky(p = null, { at = null, moment = null, heading = null, alt = null, look = null, thing = null } = {}) {
     const cam = this.renderer.camera;
+    this._skyAsked = true;
     p ||= this.homePlace();
     if (!p.name) p = { ...p, name: this.nearestCity(p.lat, p.lon, 25)?.name || null };
     this.selected = p;
     this.learn.close();
     if (this.drawer.isOpen()) this.drawer.close();
-    if (!this.sky.isOpen) { cam.flyTo({ lon: p.lon, lat: p.lat, zoom: Math.max(Math.min(cam.zoom, 8.2), 7.6) }, 650); this.renderer.poke(); }
-    const then = () => { const s = this.sky; if (!s.isOpen) return; if (moment) s.goTo?.(moment, at); else if (at) s.setTime?.(at, { sweep: true }); };
-    this.sky.enter(p)?.then?.(then, (err) => toastError(err, "Sky view isn't available"));
+    let notBefore = 0;
+    if (!this.sky.isOpen) {
+      // the map moves in on the spot to the very scale the Sky begins with, and creeps on closer until that is ready
+      const far = Math.hypot(((p.lon - cam.lon + 540) % 360) - 180, p.lat - cam.lat), ms = 800 + Math.min(900, far * 25);
+      this.mapWas = cam.zoom;
+      cam.close = true;
+      cam.flyTo({ lon: p.lon, lat: p.lat, zoom: zoomFrom(cam, p.lat, 74) }, ms);
+      clearTimeout(this._creepT);
+      this._creepT = setTimeout(() => { if (this.at === "sky" && !this.sky.leaving && !this.renderer.paused) { cam.flyTo({ lon: p.lon, lat: p.lat, zoom: zoomFrom(cam, p.lat, 56) }, 6000); this.renderer.poke(); } }, ms + 20);
+      this.renderer.poke();
+      notBefore = performance.now() + ms;
+    }
+    this.skies.wake();
+    if (this.goodSkies === undefined) this.loadGoodSkies();
+    const then = () => { const s = this.sky; if (s.isOpen && (moment || thing || look != null)) s.onArrive = () => { if (moment) s.goTo(moment, at); else if (thing) s.seekThing(thing); else s.turnTo(null, look, null, 900); }; };
+    this.sky.enter(p, { at: moment ? null : at, heading, alt, notBefore })?.then?.(then, (err) => toastError(err, "Sky view isn't available"));
   }
+
+  // a planet, a star, the space station: in the Sky, facing it, at the next hour it can be seen
+  lookUp(thing) {
+    const s = this.sky;
+    if (s.isOpen && !s.leaving) { this.learn.close(); s.seekThing(thing); } else this.openSky(null, { thing });
+  }
+
+  // Off to a sky somewhere else: a surprise, or a kind of cloud where it stands right now. A trip belongs to the Sky:
+  // the rest of the app stays with your own place. back: what brings you back to where you asked from.
+  surprise() { if (this.sky.isOpen && !this.sky.leaving) { this.learn.close(); this.sky.surprise(); } else this.trip(this.skies.next()); }
+  seekCloud(kind, spots, i = 0, back = null) {
+    if (this.sky.isOpen && !this.sky.leaving) { this.learn.close(); this.sky.seek(kind, spots, i, back); return; }
+    this.trip({ ...spots[i], find: kind, what: "" }, { kind, spots, i, back });
+  }
+  // a particular kind of sky, happening somewhere now: "sunset", "stars", "aurora"
+  wantSky(kind, back = null) {
+    const want = this.skies.want(kind).then((t) => ({ ...t, trip: true }));
+    this.trip(want, back ? { want: kind, back } : null);
+  }
+  trip(want, quest = null) {
+    this.learn.close();
+    if (this.drawer.isOpen()) this.drawer.close();
+    this.search.close?.();
+    this.card?.close(false);
+    if (this.sky.isOpen && !this.sky.leaving) { quest?.spots ? this.sky.seek(quest.kind, quest.spots, quest.i, quest.back) : this.sky.goTrip(want, { quest }); return; }
+    this.mapWas = this.renderer.camera.zoom;
+    this.sky.enter(this.realHome(), { trip: want, quest })?.catch?.((err) => toastError(err, "Sky view isn't available"));
+  }
+  notFound(err) { toastError(err || new Error("Try again in a minute."), "Couldn't find a sky to show"); }
 
   // Your location, then: its sky, its forecast (tab), kept as your place (save), or the card on the map
   locate(mode = {}) {
     if (!navigator.geolocation) return toast("This browser can't tell where it is", { body: "Search for your place instead.", type: "error" });
     navigator.geolocation.getCurrentPosition((pos) => {
       const { latitude: lat, longitude: lon } = pos.coords;
-      this.goPlace({ lat, lon, name: this.nearestCity(lat, lon)?.name || "Where I am" }, mode);
-      mode.then?.();
-    }, (err) => { toast("Couldn't find where you are", { body: err.code === 1 ? "This site isn't allowed to use your location. Search for your place instead." : "Try again in a moment, or search for your place.", type: "error" }); if (mode.save) mode.then?.(); }, { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 });
+      const p = { lat, lon, name: this.nearestCity(lat, lon)?.name || "Where I am" };
+      if (mode.save) this.keepPlace(p).then(() => (mode.then ? mode.then(this.savedPoint(p) || p) : this.goPlace(p, {})));
+      else this.goPlace(p, mode);
+    }, (err) => { toast("Couldn't find where you are", { body: err.code === 1 ? "This site isn't allowed to use your location. Search for your place instead." : "Try again in a moment, or search for your place.", type: "error" }); if (mode.save) this.choosePlace(mode.then); }, { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 });
   }
 
   // a place someone picked, and what they were doing when they picked it
   goPlace(p, mode = {}) {
     if (mode.then && !mode.save) { mode.then(p); return; }
     if (mode.save) this.keepPlace(p);
-    if (mode.sky || (this.at === "sky" && !mode.forecast)) { this.selected = p; if (this.sky.isOpen) this.sky.setPoint(p); else this.openSky(p); return; }
+    if (mode.sky || (this.at === "sky" && !mode.forecast)) { this.selected = p; if (this.sky.isOpen) this.sky.travel(p); else this.openSky(p); return; }
     if (mode.forecast || mode.tab || this.at === "forecast") { this.selectPoint(p, { fly: true, tab: mode.tab || "forecast" }); return; }
     this.learn.close();
     this.selectPoint(p, { fly: true, card: !mode.save });
   }
 
   async keepPlace(p) {
+    if (this.savedPoint(p)) return;
     try {
       await API.post("/points", { name: p.name || "Home", lat: p.lat, lon: p.lon, elev: p.elev ?? null });
       await this.loadPoints();
@@ -599,14 +749,16 @@ class App {
     if (n) this.showIndex((this.layers.index + d + n) % n);
   }
 
-  jumpToNow() {
-    const s = this.layers.steps;
-    if (!s.length) return;
-    let best = 0, bd = Infinity;
-    const now = Date.now();
-    s.forEach((st, i) => { const d = Math.abs(st.time - now); if (d < bd) { bd = d; best = i; } });
-    if (this.state.source.type !== "model") best = s.length - 1;
-    this.showIndex(best);
+  jumpToNow() { if (this.state.source.type !== "model" && this.layers.steps.length) this.showIndex(this.layers.steps.length - 1); else this.showTime(Date.now()); }
+  // the hour on the map nearest to a time (ms)
+  showTime(t) {
+    let best = -1, bd = Infinity;
+    this.layers.steps.forEach((st, i) => { const d = Math.abs(st.time - t); if (d < bd) { bd = d; best = i; } });
+    if (best >= 0) this.showIndex(best);
+  }
+  // "Show me where": a kind of weather (where.js), found on the map as it is now
+  async showWhere(id, back = null) {
+    try { this._where ||= new (await import("./where.js")).Where(this); await this._where.show(id, back); } catch (err) { toastError(err, "Couldn't look just now"); }
   }
 
   togglePlay() { this.playing ? this.stopPlay() : this.startPlay(); }
@@ -726,13 +878,14 @@ class App {
   describe(v) {
     const s = this.state.source, info = mapInfo(s, this.catalog);
     if (!s || !info) return null;
-    const cm = s.type === "radar" ? this.catalog.colormaps.mrms : this.catalog.colormaps[this.layers.product()?.cmap], kind = cm?.unit;
+    const cm = this.catalog.colormaps[cmapOf(s, this.catalog)], kind = cm?.unit;
     if (v.cat != null) {
       if (v.rate < 0.01 || v.cat === 0) return { map: info.name, value: "Dry", unit: "", words: "" };
       return { map: info.name, value: cm.categories?.find((c) => c.id === v.cat)?.name || "Precipitation", unit: "", words: `${v.rate < 1 ? "Light" : v.rate < 4 ? "Steady" : v.rate < 12 ? "Heavy" : "Very heavy"}, ${fmt("rate", v.rate)}` };
     }
     if (v.speed != null) return { map: info.name, value: fmt("wind", v.speed, { unit: false }), unit: label("wind"), words: `${inWords("wind", v.speed, s.product)}, from the ${compass(v.dir)}` };
     if (kind === "refl" && v.value < 5) return { map: info.name, value: "Dry", unit: "", words: "Nothing falling" };
+    if (kind === "aurora") return { map: info.name, value: inWords(kind, v.value), unit: "", words: v.value >= 3 ? `${Math.round(v.value)} on NOAA's scale of 100` : "", said: true };
     if (kind === "temp") return { map: info.name, value: `${Math.round(toDisplay("temp", v.value))}°`, unit: "", words: inWords("temp", v.value, s.product) };
     if (SAID.has(kind)) return { map: info.name, value: inWords(kind, v.value, s.product), unit: "", words: fmt(kind, v.value), said: true };
     return { map: info.name, value: fmt(kind, v.value, { unit: false }), unit: label(kind), words: inWords(kind, v.value, s.product) };
@@ -741,7 +894,7 @@ class App {
   formatSample(v) {
     const s = this.state.source;
     if (!s) return "";
-    const cm = s.type === "radar" ? this.catalog.colormaps.mrms : this.catalog.colormaps[this.layers.product()?.cmap];
+    const cm = this.catalog.colormaps[cmapOf(s, this.catalog)];
     const kind = cm?.unit;
     const sm = (t) => `<small>${t}</small>`;
     if (v.cat != null) {
@@ -751,6 +904,7 @@ class App {
     }
     if (v.speed != null) return `${fmt("wind", v.speed, { unit: false })}${sm(`${label("wind")} ${compass(v.dir)}`)}`;
     if (kind === "refl" && v.value < 5) return "Dry";
+    if (kind === "aurora") return `${inWords(kind, v.value)}${sm(v.value >= 3 ? Math.round(v.value) : "")}`;
     if (SAID.has(kind)) return `${inWords(kind, v.value, s.product)}${sm(fmt(kind, v.value))}`;
     if (kind === "temp") return `${Math.round(toDisplay("temp", v.value))}°${sm(label("temp"))}`;
     return `${fmt(kind, v.value, { unit: false })}${sm(label(kind))}`;
@@ -795,6 +949,7 @@ class App {
   async loadPoints() {
     this.points = await API.get("/points");
     this.overlay.setPoints(this.points);
+    this.railWeather();
   }
 
   // ------------------------------------------------------------------ observation overlays (lightning, fronts)
@@ -988,13 +1143,14 @@ class App {
     // (straight to one of the four places: the home-screen icon's shortcuts)
     if (PLACES.some(([id]) => id === hp.get("go"))) { setTimeout(() => this.go(hp.get("go")), 300); return; }
     if (hp.get("sky")) {
-      const [lat, lon] = hp.get("sky").split(",").map(Number);
-      const same = this.sky.isOpen && this.sky.p && Math.abs(this.sky.p.lat - lat) < 1e-3 && Math.abs(this.sky.p.lon - lon) < 1e-3;
-      if (!same && Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 89 && Math.abs(lon) <= 180) {
-        const saved = this.savedPoint({ lat, lon });
-        const p = saved ? { ...saved } : { lat, lon, name: this.nearestCity(lat, lon, 25)?.name || null };
-        if (this.sky.isOpen) { this.selected = p; this.sky.setPoint(p); } else setTimeout(() => this.openSky(p), 300);
-      }
+      // (a sky, with the hour and the way it was looked at)
+      const num = (k) => (hp.get(k) == null || hp.get(k) === "" ? [] : hp.get(k).split(",").map(Number).filter(Number.isFinite));
+      const [lat, lon] = num("sky"), [at = null] = num("at"), [heading = null, look = null] = num("look"), [alt = null] = num("alt");
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 89 || Math.abs(lon) > 180) return;
+      const s = this.sky, same = s.isOpen && s.p && Math.abs(s.p.lat - lat) < 1e-3 && Math.abs(s.p.lon - lon) < 1e-3;
+      if (same) { if (at) s.setTime(at, { sweep: true }); if (heading != null) s.turnTo(heading, look, null, 1300); return; }
+      const saved = this.savedPoint({ lat, lon }), p = saved ? { ...saved } : { lat, lon, name: this.nearestCity(lat, lon, 25)?.name || null };
+      if (s.isOpen) { this.selected = p; s.travel(p, { at, heading, alt }); } else setTimeout(() => this.openSky(p, { at, heading, look, alt }), 300);
       return;
     }
     if (hp.get("point")) {
@@ -1005,8 +1161,8 @@ class App {
       const p = this.points[0];
       if (p) this.selectPoint({ ...p }, { fly: true, tab: "alerts" });
       if (this.prefs.alerts === false) { this.savePref("alerts", true); this.alerts.setEnabled(true); }
-    } else if (hp.get("layer") === "radar") {
-      this.setSource({ type: "radar" });
+    } else if (hp.get("layer") === "radar" || hp.get("layer") === "aurora") {
+      this.showMap(hp.get("layer"));
     } else if (hp.get("model") && hp.get("run")) {
       const m = hp.get("model");
       if (this.model(m)) this.setSource({ type: "model", model: m, run: hp.get("run"), product: this.state.source?.product || "t2m", pinned: true });
@@ -1032,10 +1188,10 @@ class App {
     const p = {};
     if (s.type === "model" && s.best) { p.m = "best"; p.p = s.product; const st = this.layers.step(); if (st) p.t = Math.round(st.time / 1000); }
     else if (s.type === "model") { p.m = s.model; p.p = s.product; if (s.pinned) p.r = s.run; const st = this.layers.step(); if (st) p.f = st.fhr; }
-    else p.layer = s.type === "radar" ? "radar" : `sat:${s.product}`;
+    else p.layer = s.type === "sat" ? `sat:${s.product}` : s.type;
     p.ll = `${cam.lat.toFixed(2)},${cam.lon.toFixed(2)},${cam.zoom.toFixed(1)}`;
     if (p.layer && p.layer.startsWith("sat")) delete p.layer;
-    if (this.sky?.isOpen && this.sky.p) p.sky = `${this.sky.p.lat.toFixed(3)},${this.sky.p.lon.toFixed(3)}`;
+    if (this.sky?.isOpen && this.sky.p) Object.assign(p, this.sky.shot());
     setHash(p);
   }, 400);
 
@@ -1045,6 +1201,7 @@ class App {
     let t = "";
     if (s?.type === "model") { const m = this.model(this.layers?.modelOf?.() || s.model) || this.model(s.model); t = `${m.name}${m.attribution ? ` · ${m.attribution}` : " · NOAA"}`; }
     else if (s?.type === "radar") t = "NOAA MRMS";
+    else if (s?.type === "aurora") t = "Aurora: NOAA Space Weather Prediction Center";
     else if (s?.type === "sat") t = this.catalog.satAttribution;
     if (this.prefs.liveClouds !== false && s?.type !== "sat") t += " · Clouds: SSEC RealEarth";
     if (this.lightning?.enabled) t += " · Lightning: NOAA GOES GLM";
@@ -1058,7 +1215,7 @@ class App {
   bindKeys() {
     document.addEventListener("keydown", (e) => {
       if (e.target.closest("input, textarea, select, [contenteditable]") || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (document.querySelector(".modal-back, .welcome, .tour")) return;
+      if (document.querySelector(".modal-back, .welcome")) return;
       const k = e.key;
       if (k === "/") { e.preventDefault(); this.search.open(this.at === "sky" ? { sky: true } : {}); return; }
       if (k === "?") { e.preventDefault(); this.go("learn"); return; }
@@ -1092,6 +1249,7 @@ class App {
   }
 
   onUnitsChanged() {
+    this.railWeather();
     this.legend.render();
     this.card.update();
     this.timeline.setSteps(this.layers.steps);

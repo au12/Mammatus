@@ -25,6 +25,7 @@ export class Terrain {
     this.sea = real ? -elev / 1000 : -1e4;      // sea level in these heights (only the real ground knows where the sea is)
     this.attribution = attribution;
     this.key = key;
+    this.cover = null;
     let lo = Infinity, hi = -Infinity;
     for (const a of layers) for (let i = 0; i < a.length; i++) { const v = a[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
     this.min = Math.min(lo, base);
@@ -132,10 +133,74 @@ export function decodePatch(buf) {
     attribution: head.attribution || "", key: `real@${head.lat},${head.lon}` });
 }
 
-export async function fetchTerrain(lat, lon, size, signal) {
+// ------------------------------------------------------------------ what covers it, from the server (data/landcover.py)
+export const COVER_HALF = [4, 16, 64, 256];
+export const WATER = 0, TREES = 1, BARE = 2, BUILT = 3;
+export class Cover {
+  // maps: for each square, how much of each cell is water, trees, bare, built (0..255), rows south to north
+  constructor({ size, maps, attribution = "" }) {
+    this.size = size;
+    this.maps = maps;
+    this.attribution = attribution;
+  }
+  // 0..1 at a place (km from the point), by the finest square that reaches it (or a coarser one: `from`)
+  at(x, y, kind, from = 0) {
+    const S = this.size, m = Math.max(Math.abs(x), Math.abs(y));
+    let k = from;
+    while (k < 3 && m > COVER_HALF[k] * 0.985) k++;
+    const H = COVER_HALF[k], a = this.maps[k];
+    const fx = Math.min(S - 1.001, Math.max(0, (x + H) / (2 * H) * S - 0.5)), fy = Math.min(S - 1.001, Math.max(0, (y + H) / (2 * H) * S - 0.5));
+    const i = fx | 0, j = fy | 0, u = fx - i, v = fy - j, o = (j * S + i) * 4 + kind, p = o + S * 4;
+    return ((a[o] * (1 - u) + a[o + 4] * u) * (1 - v) + (a[p] * (1 - u) + a[p + 4] * u) * v) / 255;
+  }
+  // the mean of a square of the land round the point
+  mean(kind, r) {
+    let s = 0, n = 0;
+    for (let y = -r; y <= r; y += r / 12) for (let x = -r; x <= r; x += r / 12) { s += this.at(x, y, kind); n++; }
+    return s / n;
+  }
+}
+export function decodeCover(buf) {
+  const u8 = new Uint8Array(buf);
+  if (u8.length < 12 || u8[0] !== 77 || u8[1] !== 77 || u8[2] !== 67 || u8[3] !== 49) throw new Error("Not a land cover map");
+  const hlen = new DataView(buf).getUint32(4, true), head = JSON.parse(new TextDecoder().decode(u8.subarray(8, 8 + hlen)));
+  if (head.off) return null;                       // (Antarctica and the far north aren't on it)
+  const S = head.size, n = S * S;
+  if (!(S >= 64 && S <= 1024) || head.half?.length !== 4 || u8.length < 8 + hlen + n * 16) throw new Error("Damaged land cover map");
+  const maps = [];
+  for (let k = 0, off = 8 + hlen; k < 4; k++) {
+    const a = new Uint8Array(n * 4);
+    for (let c = 0; c < 4; c++) for (let j = 0; j < S; j++) for (let i = 0, v = 0, o = (j * S) * 4 + c; i < S; i++, o += 4) a[o] = v = (v + u8[off++]) & 255;
+    maps.push(a);
+  }
+  return new Cover({ size: S, maps, attribution: head.attribution || "" });
+}
+async function getCover(lat, lon, signal) {
+  const r = await fetch(`/api/sky/cover?lat=${lat}&lon=${lon}`, { credentials: "same-origin", headers: { "X-Mammatus": "1" }, signal });
+  return r.ok ? decodeCover(await r.arrayBuffer()) : null;
+}
+
+// (kept for the last few places, and asked for ahead of time for the next one: see trip.js)
+const kept = new Map();
+export function fetchTerrain(lat, lon, size, signal) {
+  const key = `${lat},${lon},${size}`, had = kept.get(key);
+  if (had) return had;
+  const p = getTerrain(lat, lon, size, signal);
+  kept.set(key, p);
+  p.catch(() => { if (kept.get(key) === p) kept.delete(key); });
+  while (kept.size > 3) kept.delete(kept.keys().next().value);
+  return p;
+}
+// The ground, and with it what covers it (terrain.cover: null when nobody can say). The ground waits a little for that.
+async function getTerrain(lat, lon, size, signal) {
+  const cover = getCover(lat, lon, signal).catch(() => null), t = await getHeights(lat, lon, size, signal);
+  t.cover = await Promise.race([cover, new Promise((r) => setTimeout(r, 5000, null))]);
+  return t;
+}
+async function getHeights(lat, lon, size, signal) {
   let resp;
   try {
-    resp = await fetch(`/api/sky/terrain?lat=${lat}&lon=${lon}&size=${size}`, { credentials: "same-origin", headers: { "X-Mammatus": "1" }, signal });
+    resp = await fetch(`/api/sky/terrain?lat=${lat}&lon=${lon}&size=${size}&v=2`, { credentials: "same-origin", headers: { "X-Mammatus": "1" }, signal });
   } catch (err) {
     if (err?.name === "AbortError") throw err;
     throw new ApiError(navigator.onLine ? "Can't reach the server." : "You're offline.", 0);

@@ -40,6 +40,8 @@ export class Renderer extends EventTarget {
     this.camera = new Camera();
     this.progs = new Map();
     this.look = { dim: 1, styled: 0, clouds: 1, realism: 1, styleZoom: true };
+    this.tilesHeld = false;  // (racing out from the ground: pictures of places that fly by are not worth asking for)
+    this.plain = 0;          // 1: the Earth as it is, by day and night under its clouds, without the map's layers and lines (sky/trip.js)
     this.landColor = [0.078, 0.094, 0.126];
     this.waterColor = [0.026, 0.038, 0.066];
     this.field = null;
@@ -365,11 +367,13 @@ export class Renderer extends EventTarget {
       sc.sig = null;
       this._drawBase(common, U, t);
     }
-    if (this.particles?.enabled && this.particles.fade > 0 && this.particles.tex) this._drawParticles(common, now, animParticles);
-    if (this.tiles.enabled) this.tiles.update(cam, U.d);
+    const plain = this.plain > 0.5;
+    if (!plain && this.particles?.enabled && this.particles.fade > 0 && this.particles.tex) this._drawParticles(common, now, animParticles);
+    if (this.tiles.enabled && !this.tilesHeld) this.tiles.update(cam, U.d);
     const zoom = cam.zoom;
     this._linesSorted ||= [...this.lines.values()].sort((a, b) => (a.z ?? 0) - (b.z ?? 0));
     const lines = this._linesSorted.filter((l) => l.visible !== false && zoom >= (l.minZoom ?? -9) && zoom < (l.maxZoom ?? 99));
+    if (plain) return;
     if (lines.length) this._drawLines(common, lines);
     this._safe("fronts", () => this.frontLayer.draw(common));
     this._safe("labels", () => this.labels.draw(common));
@@ -393,13 +397,13 @@ export class Renderer extends EventTarget {
     const skyVisible = t < 0.999 && !this._globeCoversScreen(U.d);
     if (skyVisible) this._drawSky(common, 1 - t);
     this._drawSurface(common, t);
-    if (this.fills?.visible && this.fills.colorTex) this._drawFills(common);
+    if (this.fills?.visible && this.fills.colorTex && this.plain < 0.5) this._drawFills(common);
   }
 
   // Everything the cached surface depends on.
   _surfaceSig(U) {
     const f = this.field, L = this.look;
-    return `${this.camera.version}|${U.d.t.toFixed(4)}|${this.surfaceVersion}|${f ? `${f.mix}|${f.opacity}` : "-"}|${L.dim}|${L.styled}|${L.clouds}|${L.realism}|${L.styleZoom}|${this.timeInfo.gmst}|${this.canvas.width}x${this.canvas.height}`;
+    return `${this.camera.version}|${U.d.t.toFixed(4)}|${this.surfaceVersion}|${f ? `${f.mix}|${f.opacity}` : "-"}|${L.dim}|${L.styled}|${L.clouds}|${L.realism}|${L.styleZoom}|${this.plain}|${this.timeInfo.gmst}|${this.canvas.width}x${this.canvas.height}`;
   }
 
   _surfaceTarget() {
@@ -563,7 +567,7 @@ export class Renderer extends EventTarget {
 
   _drawSurface(common, t) {
     const gl = this.gl;
-    const f = this.field;
+    const plain = this.plain || 0, f = plain < 1 ? this.field : null;
     const defs = [];
     if (t >= 0.999) defs.push("FLAT"); else if (t > 0.001) defs.push("MESH");
     if (f) defs.push("FIELD_ON");
@@ -577,8 +581,8 @@ export class Renderer extends EventTarget {
     const u = p.uniforms;
     gl.uniform3fv(u.u_sun, this.timeInfo.sun);
     const zoomStyle = this.look.styleZoom ? smooth(4.6, 7.2, this.camera.zoom) : 0;
-    const styled = Math.max(this.look.styled, zoomStyle);
-    gl.uniform4f(u.u_look, this.look.dim, styled, clouds, this.look.realism * (1 - t));
+    const styled = Math.max(this.look.styled, zoomStyle) * (1 - plain), to = (a, b) => a + (b - a) * plain;
+    gl.uniform4f(u.u_look, to(this.look.dim, 1), styled, clouds, to(this.look.realism, 1) * (1 - t));
     gl.uniform3fv(u.u_land, this.landColor);
     gl.uniform3fv(u.u_water, this.waterColor);
     let unit = 0;
@@ -596,7 +600,7 @@ export class Renderer extends EventTarget {
       bind("u_ptab", tl.ptab);
       bind("u_atlas", tl.atlas, gl.TEXTURE_2D_ARRAY);
       gl.uniform4fv(u.u_tcen, t >= 0.999 ? tl.center(this.camera) : [0, 0, 0, 0]);
-      gl.uniform4f(u.u_tile, tl.texelPx, tl.source.maxZ, smooth(4.2, 6.4, this.camera.zoom), 0);
+      gl.uniform4f(u.u_tile, tl.texelPx, tl.source.maxZ, smooth(4.2, 6.4, this.camera.zoom) * (1 - plain), smooth(6.6, 8.4, this.camera.zoom));       // (on a trip it is as light down there as it is)
     }
     if (f) {
       const zeroTex = f.kind === 1 ? this.tex.zero2 : this.tex.zero;
@@ -610,7 +614,7 @@ export class Renderer extends EventTarget {
       gl.uniform1fv(u.u_stops, f.stops);
       gl.uniform1i(u.u_nstops, f.nstops);
       gl.uniform1f(u.u_lutRows, f.lutRows || 1);
-      gl.uniform1f(u.u_opacity, f.opacity ?? 0.88);
+      gl.uniform1f(u.u_opacity, (f.opacity ?? 0.88) * (1 - plain));
       setGrid(gl, u, f.grid);
     }
     if (defs.includes("MESH")) {

@@ -1,5 +1,57 @@
 # Changelog
 
+## 2.0.0 — 2026-12-25
+
+The sky, redrawn. Clouds are shaped like real ones, lit like real ones and drift at their true speed; the night has a telescope, the space station and the aurora; one button takes you to somebody else's sky, as it is at this minute; and everything goes by its true name.
+
+### Added
+- **Surprise me.** The die beside the place's name takes you up through your own clouds, over the globe, and down into another sky as it is right now: one of 180 viewpoints, each picked by hand with the direction to face, chosen for its weather and its light. Mostly mountains, coasts and islands; one trip in twenty goes to the open ocean, if something is going on out there. *Back to* your own place is always there.
+- **Find one now.** Each page of the cloud atlas takes you to a real one: the clouds over every piece of land on Earth are named once an hour from NOAA's global forecast, and you land beside one, in daylight if there is any, with a ring on it. When there is none, it says when and where the next will be.
+- **Show me where.** Lessons, weather words and legends fly to the nearest real example on the map: a front with the temperatures on either side, a low, snow, freezing rain, fog, the jet stream, the last lightning strike.
+- **A telescope.** After dark, tap the Moon, a planet or one of eight nebulae and galaxies and choose *Look closer*. The Moon has a real map with tonight's shadow line, Jupiter its four moons where they stand, Saturn its rings at their tilt.
+- **The space station and bright satellites, live.** They cross the sky when they really do and go out as they enter the Earth's shadow. The card lists the next passes, says whether it will be clear, plays one for you, or reminds you ten minutes before.
+- **Spin the night.** After dark the strip runs from noon to noon and turns like a wheel: flick it, and the stars draw arcs round the pole.
+- **The aurora,** borealis and australis, in the Sky where NOAA measures it and never stronger, and as a map.
+- **Postcards.** The camera keeps the sky in front of you as a card with the place, the hour and a stamp of its own cloud. The newest hundred are on your server, on every device you sign in on, and each can take you back.
+- **Good skies.** A message before a colorful sunset, a clear dark night or the aurora at your place, one a day at most, with the reason in it. The switch is at the top of Notifications.
+- **Mammatus has a page for mammatus** in the cloud atlas, and there is a lesson on the aurora.
+- **Search finds the sky:** planets, stars, constellations, showpieces and the space station.
+
+### Changed
+- **Everything goes by its true name.** Clouds are called what the International Cloud Atlas calls them, in the Sky, the lessons, the search and on postcards: cumulus, not "fair-weather puffs", and with the species where the forecast shows it (cumulus humilis, cumulonimbus capillatus incus). A storm's anvil is part of its cumulonimbus, not a cirrostratus, a storm on the horizon is in the list of what you can see, and mammatus have a card with a button that flies you up to them. So are the maps: CAPE instead of "storm fuel", precipitation type, dewpoint, helicity. Plain words stand beside the names, above all in Learn, and the search still knows the nicknames.
+- **The clouds are new from the ground up.** Cumulus are cut from a simulation of real convection, layered clouds from the cells such layers break into, cirrus from ice drawn out by the wind. The picture is complete in every frame, moving or still, so the grain, the stutter and the specks at their edges are gone.
+- **Clouds drift at the wind's own speed.** They ran at four times that until now. Only Play, Sunset and the wheel run faster, and the line under the clock says how much.
+- **You are the balloon.** The *Ground / Fly / Side view* switch is gone: the scale at the right does it, from the ground to 43,000 feet, with *Side view* under it. Going up, stepping back to the side view, coming back in and arriving from the map are short films now, and none of them forgets your height, direction, zoom or hour.
+- **Sunset is played, not jumped to.** It runs through the color, rests where that is best, and sets later when you are high up.
+- **Trees are planted once,** within a couple of miles of you, and stay. They no longer appear, vanish or change while you look round.
+- **Smooth edges.** Ridges and treetops are drawn as real shapes with four samples a pixel.
+- **The land is truer.** Lakes and seas lie level and mirror the hills and the clouds, woods stand only where they grow, sand and salt stay bare, and towns light up at night, all from ESA's land cover map.
+- **Every place on its own clock,** in the Sky, the forecast and on the map, with yours beside it.
+- **The first minute asks one thing:** where you are. The tour does things now instead of pointing at them; it is in Learn and Settings, too.
+- **The map has less on it.** *All maps* stays put, near-twins (four precipitation totals, three kinds of snowfall, three of CAPE) are one map with a choice in the legend, the legend folds to one line on phones, and the Forecast button wears the weather at your place.
+- **Hours of the forecast open the sky.** Tap one to stand under it.
+- **Renamed:** *Constellations* is *Star map*, *Save a picture* is *Postcard*, *How to read this* is *What is this?*
+- **The README is a short front page.** Everything it held is in `docs/`, brought up to date.
+
+### Fixed
+- **Back on a phone closes the top thing** (search, a page, the Sky) instead of leaving the app.
+- **Lessons and clouds in the search have their icons back.**
+- **One temperature per place.** The card on the map could show two.
+- **A place abroad no longer shows your clock** as if it were its own, and the sun on its strip stands where it belongs.
+- **Names in the night sky fade behind clouds,** and a full moon no longer makes "a good night for stars".
+- **The far north stands at sea level.** Iceland was drawn 65 m (213 ft) too high in the Sky, with a wall along every beach, and Greenland, Svalbard, the Faroes, Alaska and northern Canada were off by what the Earth's shape is there. And slopes no longer run out over fjords and lakes.
+- **No sun over a day with six chances in ten of rain.**
+- **False towers and pits in the land** (one in Lake Atitlán was seven kilometers high) are leveled.
+
+### Faster
+- **The Sky finds its own level** in finer steps while you watch, and keeps to it: eight levels, from an old phone to a large screen.
+- **Trips have no wait after the first:** the next two places are fetched while you look at this one.
+
+### Removed
+- The *Time zone* setting (every place has its own), *Golden hour* (Sunset plays through it), the switch for measured cloud heights (always on), and tilting the phone.
+
+If a proxy in front of the server limits uploads to 1 MB, postcards still fit; `docs/reverse-proxy.md` now suggests 8 MB. Tested here in Chrome and Firefox with software drawing only, at desktop and phone sizes: how fast the new Sky runs on a real graphics card or phone still has to be seen.
+
 ## 1.7.0 — 2026-12-25
 
 Mammatus, rebuilt around three plain questions: what's coming, what am I looking at, and what will the sky look like? The whole interface is new and speaks in everyday words, there are lessons with moving pictures, and the Sky view is drawn afresh: it opens from the ground on the real land, and it no longer dissolves into mush when you stop to look at it.

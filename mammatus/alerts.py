@@ -5,6 +5,10 @@ Rule kinds:
   threshold    a forecast metric crossing a value at a saved point (Open-Meteo, multi-model)
   precip_soon  precipitation starting within the hour at a saved point (15-minute data)
   run          a model run finished publishing
+  good_skies   an evening worth going outside for at a saved point: a colorful sunset, a clear dark night,
+               the aurora; one a day at most (data/goodsky.py has the rules)
+
+And reminders: one message at one time, set from a card in the Sky ("the space station in ten minutes").
 """
 
 from __future__ import annotations
@@ -47,7 +51,7 @@ def clean_rule_params(kind: str, params) -> dict:
     Used by the API on the way in and by the engine on the way out, so a rule stored by an older
     version (or edited by hand) can never take the alert loops down for everyone."""
     from .data.catalog import METEOGRAM_MODELS
-    from .data.models import REGISTRY
+    from .config import ALL_MODELS
 
     p = params if isinstance(params, dict) else {}
     out: dict = {}
@@ -87,7 +91,7 @@ def clean_rule_params(kind: str, params) -> dict:
             out["models"] = models or None
     elif kind == "run":
         model = p.get("model")
-        if not isinstance(model, str) or model not in REGISTRY:
+        if not isinstance(model, str) or model not in ALL_MODELS:
             raise ValueError("Bad model")
         out["model"] = model
         complete = p.get("complete", True)
@@ -100,6 +104,19 @@ def clean_rule_params(kind: str, params) -> dict:
                     or not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 23 for c in cycles)):
                 raise ValueError("Bad cycles")
             out["cycles"] = sorted(set(cycles)) or None
+    elif kind == "good_skies":
+        for k in ("sunset", "dark", "aurora"):
+            v = p.get(k, True)
+            if not isinstance(v, bool):
+                raise ValueError("Bad choice")
+            out[k] = v
+        tz = p.get("tz")
+        if tz is not None:
+            try:
+                ZoneInfo(str(tz)[:64])
+                out["tz"] = str(tz)[:64]
+            except Exception:
+                raise ValueError("Bad time zone") from None
     elif kind != "precip_soon":
         raise ValueError("Unknown rule type")
     return out
@@ -196,6 +213,7 @@ class RulesEngine:
         self.nws = nws
         self.om = openmeteo
         self.runs = runs
+        self.skies = None                 # data/goodsky.py GoodSkies, once the app has one
         self._tasks: list[asyncio.Task] = []
         runs.on_update(self.on_run_update)
 
@@ -377,6 +395,86 @@ class RulesEngine:
             st["at"] = now
             self._save_state(r["id"], st)
 
+    # -- reminders -----------------------------------------------------------
+    async def check_reminders(self) -> None:
+        db, now = get_db(), int(time.time())
+        for r in db.all("SELECT r.* FROM reminders r JOIN users u ON u.id=r.user_id WHERE r.at<=? AND u.disabled=0 ORDER BY r.at", (now,)):
+            db.execute("DELETE FROM reminders WHERE id=?", (r["id"],))
+            if now - r["at"] > 1800:
+                continue                    # (the server was off: what it was about is over)
+            await self.notifier.notify(r["user_id"], "reminder", r["title"], r["body"], {"url": r["url"] or "/"},
+                                       urgency="high", tag=f"rem-{r['id']}")
+
+    # -- good skies ----------------------------------------------------------
+    async def check_good_skies(self, now: float | None = None) -> None:
+        """One a day at most, the aurora before a sunset before a dark night; nothing between ten at night and
+        eight in the morning, except the lights until midnight."""
+        if self.skies is None:
+            return
+        now = time.time() if now is None else now
+        for r in self._rules("good_skies"):
+            if r.get("lat") is None:
+                continue
+            try:
+                await self._good_sky(r, now)
+            except FetchError as exc:
+                log.debug("good skies: %s", exc)
+            except Exception:
+                log.exception("good skies rule %s failed", r["id"])
+
+    async def _good_sky(self, r: dict, now: float) -> None:
+        from .data import goodsky as G
+
+        st, p, lat, lon = r["state"], r["params"], r["lat"], r["lon"]
+        try:
+            zone = ZoneInfo(st.get("tz") or p.get("tz") or self.notifier.tz)
+        except Exception:
+            zone = timezone.utc
+        here = datetime.fromtimestamp(now, zone)
+        day, hour = here.strftime("%Y-%m-%d"), here.hour + here.minute / 60.0
+        if not 8.0 <= hour < 24.0 or st.get("day") == day:
+            return
+        sunset = G.astro.crossing(now, lat, lon, -0.27, False)
+        until = (sunset - now) / 60.0 if sunset else 1e9
+        turn = {"aurora": p["aurora"] and hour >= 12.0 and now - st.get("asked", 0) > 3000,
+                "sunset": p["sunset"] and hour < 22.0 and 55.0 <= until <= 80.0,
+                "dark": p["dark"] and 17.0 <= hour < 17.5 and st.get("night") != day}
+        if not any(turn.values()):
+            return
+        want = tuple(k for k in turn if turn[k])
+        o = await self.skies.tonight(lat, lon, now, want + (("sunset",) if turn["dark"] and "sunset" not in want else ()))
+        if o.get("tz") and o["tz"] != st.get("tz"):
+            st["tz"] = o["tz"]
+        clock = lambda t: datetime.fromtimestamp(t, zone).strftime("%-I:%M %p")  # noqa: E731
+        name, link = r["pname"], f"/#sky={lat:.3f},{lon:.3f}"
+        say = None
+        if turn["aurora"]:
+            st["asked"] = now
+            a = o.get("aurora")
+            if a:
+                say = ("aurora", f"Aurora {'australis' if a['way'] == 'south' else 'borealis'} possible over {name} tonight",
+                       f"The {a['way']}ern lights, best around {clock(a['t'])}. " + ("They could stand overhead. " if a["over"] else f"Look {a['way']}, low over the horizon. ") + "Get away from lights and give your eyes ten minutes.",
+                       f"{link}&at={a['t']}&look={180 if a['way'] == 'south' else 0},24")
+        s = o.get("sunset")
+        colorful = bool(s and s["odds"] >= G.COLORFUL)
+        if not say and turn["sunset"] and colorful:
+            sky = "high clouds" if s["high"] >= s["mid"] else "mid-level clouds"
+            say = ("sunset", f"A colorful sunset is likely, {clock(s['t'])}", f"{sky[0].upper()}{sky[1:]} over {name}, and clear far to the {G.side(s['az'])}. Best from {clock(s['t'] + 420)}.",
+                   f"{link}&at={s['t'] + 480}&look={s['az']},14")
+        if turn["dark"]:
+            st["night"] = day
+            d, nights = o.get("dark"), [n for n in st.get("nights", []) if isinstance(n, (int, float)) and now - n < 5.5 * 86400]
+            # (where clear nights are common, only the first after five without)
+            if d and not say and not nights and not (p["sunset"] and colorful):
+                say = ("dark", f"A clear, dark night at {name}", f"From {clock(d['from'])} to {clock(d['to'])}, no cloud and no bright moon. Good for stars.",
+                       f"{link}&at={d['from'] + 1800}")
+            st["nights"] = (nights + [now])[-6:] if d else nights
+        if say:
+            kind, title, body, url = say
+            st["day"] = day
+            await self.notifier.notify(r["user_id"], "good_skies", title, body, {"point": r["point_id"], "url": url, "what": kind}, tag=f"sky-{r['id']}")
+        self._save_state(r["id"], st)
+
     # -- model runs ----------------------------------------------------------
     async def on_run_update(self, model: str, info, new_steps: list[int]) -> None:
         if not info.steps:
@@ -421,6 +519,8 @@ class RulesEngine:
             asyncio.create_task(self._loop(self.check_nws, 120, 20), name="rules-nws"),
             asyncio.create_task(self._loop(self.check_thresholds, 1800, 60), name="rules-threshold"),
             asyncio.create_task(self._loop(self.check_precip_soon, 600, 40), name="rules-precip"),
+            asyncio.create_task(self._loop(self.check_reminders, 20, 10), name="reminders"),
+            asyncio.create_task(self._loop(self.check_good_skies, 600, 90), name="rules-good-skies"),
         ]
 
     async def stop(self) -> None:

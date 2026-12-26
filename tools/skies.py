@@ -25,6 +25,7 @@ VIEWS = {
     "Cs": dict(at=PLAINS, sun=33, down=True, off=0, look=26, fov=78),
     "Cc": dict(at=AVL, sun=44, down=True, off=80, look=34, fov=62),
     "Fg": dict(at=SMOKY, sun=9, down=False, off=75, look=2, fov=60, up=0.40),
+    "mammatus": dict(at=PLAINS, sun=3.2, down=True, off=128, look=27, fov=72),
 }
 NAMES = tuple(f"atlas-{g}" for g in VIEWS)
 
@@ -83,15 +84,28 @@ def box(sky, scene: str, lat: float, terrain, elev: float):
         maps["ltng"] = (4.0 * np.clip(tower - 0.4, 0, 1)).astype(np.float32)
         base(1000.0)
         sfc.update(cape=2800.0, pbl=1300.0)
+    elif g == "mammatus":
+        # the same kind of storm going away to the east, its anvil right overhead with nothing under it, the sun low behind
+        cx, cy = 34.0, 6.0
+        tower = np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * 6.5 ** 2))
+        core = np.clip(tower * 1.6, 0, 1) * (tower > 0.2)
+        slab(1000.0, 9600.0, core, liq=1.4, cum=1.0, ramp=True)
+        anvil = np.clip(1.25 - (((x - 14.0) / 36.0) ** 2 + ((y - 2.0) / 40.0) ** 2), 0, 1)
+        slab(8000.0, 11600.0, np.maximum(anvil, core), ice=0.35, cum=0.1)
+        sky.add_precip(b, 5000.0, 38.0 * np.clip(tower * 1.3 - 0.25, 0, 1))
+        maps["refc"] = (62.0 * np.clip(tower * 1.25, 0, 1) - 5.0).astype(np.float32)
+        maps["ltng"] = (4.0 * np.clip(tower - 0.4, 0, 1)).astype(np.float32)
+        base(1000.0)
+        sfc.update(cape=2800.0, pbl=1300.0)
     elif g == "St":
         slab(420.0, 900.0, 0.94 + 0.06 * noise(3, 0.05), liq=0.26, cum=0.08)
         base(420.0)
         sfc.update(vis=9000.0, d2m=ground - 2.0, pbl=500.0)
     elif g == "Sc":
-        slab(1300.0, 1800.0, 0.60 + 0.34 * noise(3, 0.10), liq=0.3, cum=0.72)
+        slab(1300.0, 1800.0, 0.62 + 0.34 * noise(3, 0.10), liq=0.3, cum=0.50)
         base(1300.0)
     elif g == "Ac":
-        slab(3900.0, 4350.0, 0.44 + 0.36 * noise(9, 0.08), liq=0.11, cum=0.95)
+        slab(3900.0, 4350.0, 0.40 + 0.32 * noise(9, 0.08), liq=0.11, cum=0.95)
     elif g == "As":
         slab(4000.0, 4500.0, 0.97 + 0.03 * noise(9, 0.05), liq=0.0022, cum=0.0)
     elif g == "Ci":

@@ -28,12 +28,12 @@ function timeZone(v) {
 function source(v) {
   if (!isObj(v)) return undefined;
   const id = str(40);
-  if (v.type === "radar") return { type: "radar" };
+  if (v.type === "radar" || v.type === "aurora") return { type: v.type };
   if (v.type === "sat" && id(v.product)) return { type: "sat", product: v.product };
   if (v.type === "model" && id(v.model) && id(v.product)) return { type: "model", model: v.model, product: v.product, ...(typeof v.best === "boolean" ? { best: v.best } : {}) };
   return undefined;
 }
-// the quick maps along the top: "radar", "sat:<id>" or a map's id, each once
+// the quick maps along the top: "radar", "aurora", "sat:<id>" or a map's id, each once
 const mapList = (v) => (Array.isArray(v) && v.length <= 24 && v.every((x) => typeof x === "string" && /^[a-z0-9:]{1,40}$/i.test(x)) ? [...new Set(v)] : undefined);
 
 const SCHEMA = {
@@ -51,11 +51,11 @@ const SCHEMA = {
   mgRange: oneOf(2, 5, 10, 16),
   sndModel: str(60),
   parcel: oneOf("sb", "ml", "mu"),
-  skyFrom: oneOf("side", "ground"),        // (skyView, before 1.7: the side was where the Sky view began then)
+  skiesAsked: (v) => (Number.isInteger(v) && v >= 0 && v <= 99 ? v : undefined),
   skySource: oneOf("auto", "hrrr", "rrfs", "gfs", "ecmwf_ifs025", "icon_seamless", "gem_seamless"),
 };
 for (const k of ["smooth", "lightningAnim", "lowPower", "rememberView", "alerts", "lightning", "fronts", "liveClouds",
-  "particles", "cities", "counties", "realistic", "skyObs", "skySound", "skyTilt", "skyFigures", "skyNames"]) SCHEMA[k] = bool;
+  "particles", "cities", "counties", "realistic", "skySound", "skyNames", "skySlow", "skyFlown"]) SCHEMA[k] = bool;
 
 export function sanitizePrefs(raw) {
   const out = {};

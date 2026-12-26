@@ -1,10 +1,10 @@
 """Take the pictures that ship with Mammatus: the clouds of the Learn pages, and the README's screenshots.
 
-    python tools/pictures.py clouds              # all twelve -> mammatus/static/img/clouds (20 minutes without a GPU)
+    python tools/pictures.py clouds              # all thirteen -> mammatus/static/img/clouds (half an hour without a GPU)
     python tools/pictures.py clouds Cu Cb        # just these
-    python tools/pictures.py shots               # -> docs/screenshots, from the demo server
-    python tools/pictures.py shots sky wind      # just these
-    MAMMATUS_PASSWORD=... python tools/pictures.py shots wind --base http://10.0.0.5:8080 --user me    # real weather
+    python tools/pictures.py shots               # -> docs/screenshots: the skies and pages, from the demo server
+    python tools/pictures.py shots sky learn     # just these
+    MAMMATUS_PASSWORD=... python tools/pictures.py shots --base http://10.0.0.5:8080 --user me    # the maps, with real weather
 
 It starts a demo server of its own (tools/demo_server.py) unless --base names a running one. Needs playwright
 with Chrome, Pillow, and the network: the land under the Sky view is satellite photos and elevation tiles.
@@ -58,19 +58,19 @@ SKY = """async (o) => {
     was = el;
   }
   S.timeRange = () => [t - 5 * 86400, t + 5 * 86400];
-  app.prefs.skyFrom = o.mode || 'ground'; app.prefs.skyFigures = !!o.figures; app.prefs.liveClouds = false;
+  app.prefs.liveClouds = false;
   await S.enter({ lat: o.lat, lon: o.lon, name: o.name || null });
   S.r.setDetail(0); S.r.setScale(0.34);
-  S.intro = null; S.alt = S.altNow = o.up || 0; S.altAnim = null;
   S.setTime(t); S.tAnim = null; S.tDisp = t;
   const sun = A.sun(new Date(t * 1000), o.lat, o.lon);
-  Object.assign(S.view, { heading: o.to ?? sun.az + (o.off || 0), look: o.look ?? 16, fov: o.fov ?? 70 });
-  if (o.zoom != null) S.view.zoom = o.zoom;
-  if (o.pitch != null) S.view.pitchU = o.pitch;
+  S.show();
+  S.pose({ heading: o.to ?? sun.az + (o.off || 0), look: o.look ?? null, fov: o.fov ?? 74, alt: o.up || 0, mode: o.mode, zoom: o.zoom, pitch: o.pitch });
+  if (o.stars) S.starMap(true);
+  S.hush(0);
   window.__sky = { t, view: { ...S.view } };
 }"""
-READY = "S.r && S.r.ready && S.display.A && !S.loading && !S.display.morph && S.dem && !S.reliefAnim && S.appear.v >= 1 && (S.land || !S.landKey || S.landKey.startsWith('null'))"
-HOLD = "() => { cancelAnimationFrame(S.raf); S.raf = 0; S.kick = () => {}; S.r.setDetail(2); S.r.setScale(0.5); S.tAnim = null; S.tDisp = __sky.t; Object.assign(S.view, __sky.view); S.turn = null; S.syncMode?.(); S.placeKnob?.(); S.renderTime?.(); }"
+READY = "S.r && S.r.ready && S.display.A && !S.loading && !S.display.morph && S.dem && !S.reliefAnim && S.appear.v >= 1 && S.land !== null"
+HOLD = "() => { cancelAnimationFrame(S.raf); S.raf = 0; S.kick = () => {}; S.r.setDetail(2); S.r.setScale(0.5); S.tAnim = null; S.tDisp = __sky.t; Object.assign(S.view, __sky.view); S.arrival = S.turn = S.altFilm = null; S.syncMode(); S.renderDay(); }"
 
 
 class Shoot:
@@ -87,7 +87,9 @@ class Shoot:
             if not r.ok:
                 sys.exit(f"sign-in failed: {r.text()}")
             Shoot.signed_in = {"cookies": self.ctx.storage_state()["cookies"], "origins": []}
-        self.ctx.request.patch(f"{base}/api/auth/me", data=json.dumps({"prefs": {"seen": "1.7", "lightning": False, "fronts": False, "tz": device.get("timezone_id", "America/New_York")}}), headers=head)
+        self.ctx.request.patch(f"{base}/api/auth/me", data=json.dumps({"prefs": {"seen": "2.0", "basemap": "s2", "lightning": False, "fronts": False, "tz": device.get("timezone_id", "America/New_York")}}), headers=head)
+        # (of the photo layers, the 2016 Sentinel-2 mosaic is the one whose licence lets pictures of it be passed on: CC BY 4.0)
+        self.ctx.route("**/s2cloudless-2024_3857/**", lambda r: r.continue_(url=r.request.url.replace("s2cloudless-2024_3857", "s2cloudless_3857")))
         self.page = self.ctx.new_page()
         self.page.on("pageerror", lambda e: print("   page error:", e))
         self.page.set_default_timeout(240000)
@@ -98,7 +100,7 @@ class Shoot:
         self.page.wait_for_function("window.mammatus && mammatus.layers && mammatus.layers.current && !document.getElementById('splash')")
         self.page.wait_for_timeout(2500)
 
-    def sky(self, scene, rays=36, basemap="esri", **o):
+    def sky(self, scene, rays=36, basemap="s2", **o):
         """Open a sky and draw it out. at, sun, down, off or to, look, fov, up, mode, zoom, pitch, name: see SKY."""
         if self.data_dir:
             Path(self.data_dir, "sky_scene").write_text(scene or "")
@@ -131,8 +133,6 @@ class Shoot:
 # ------------------------------------------------------------------ the clouds of the Learn pages
 def clouds(pw, args, data_dir):
     s = Shoot(pw, args.base, args.user, args.password, dict(viewport={"width": 1120, "height": 630}, device_scale_factor=1), data_dir)
-    # (of the photo layers, the 2016 Sentinel-2 mosaic is the one whose licence lets pictures of it be passed on: CC BY 4.0)
-    s.ctx.route("**/s2cloudless-2024_3857/**", lambda r: r.continue_(url=r.request.url.replace("s2cloudless-2024_3857", "s2cloudless_3857")))
     CLOUDS.mkdir(parents=True, exist_ok=True)
     june = time.mktime((time.gmtime().tm_year + 1, 6, 20, 4, 0, 0, 0, 0, 0))
     for g in args.names or skies.VIEWS:
@@ -153,7 +153,8 @@ def keep(g, im):
 
 
 # ------------------------------------------------------------------ the README's screenshots
-AVL, DENVER, ZERMATT, PUGET = (35.6, -82.55), (39.75, -104.99), (46.021, 7.749), (47.61, -122.33)
+AVL, DENVER, KANSAS = (35.6, -82.55), (39.75, -104.99), skies.PLAINS
+MILFORD, QUIRAING, KIRKJUFELL, MONUMENT = (-44.639, 167.908), (57.628, -6.29), (64.925, -23.31), (36.983, -110.113)
 
 
 def on_map(where, then=None, wait=3500):
@@ -175,14 +176,12 @@ def on_sky(scene, then=None, **o):
 
 
 PLACE = "mammatus.selected = { lat: 35.595, lon: -82.551, name: 'Asheville' }; "
+# (a saved place, so that the settings show how things look when the app is in use)
+HOME = """fetch('/api/points', { method: 'POST', headers: { 'X-Mammatus': '1', 'Content-Type': 'application/json' },
+  body: JSON.stringify({ name: 'Home', lat: 35.595, lon: -82.551, elev: 650 }) }).then(() => mammatus.loadPoints())"""
 LIGHTNING = "mammatus.showMap('sat:globalir').then(() => mammatus.setLightning(true))"
 FRONTS = "mammatus.setFronts(true)"
-CARD = "mammatus.selectPoint({ lat: 36.85, lon: -76.29, name: 'Norfolk' }, { card: true })"
-# turns the globe until the middle of the Milky Way (right ascension 266.4) stands just to the right of it
-CORE = """() => {
-  const r = mammatus.renderer, lon = 266.4 - r.timeInfo.gmst * 180 / Math.PI - 180 + 25;
-  r.camera.flyTo({ lat: 17, lon: ((lon + 900) % 360) - 180, zoom: 0.8 }, 10); r.poke();
-}"""
+CARD = "mammatus.selectPoint({ lat: 36.217, lon: -81.675, name: 'Boone' }, { card: true })"
 # the brightest moment of a stroke, over the finished picture
 FLASH = """() => {
   S.held = true;
@@ -198,43 +197,76 @@ FLASH = """() => {
   if (best) for (let i = 0; i < 3; i++) S.draw(performance.now(), { moving: false, dataChanged: false, flashes: best.f.lights, bolts: best.f.bolts });
   return best?.l;
 }"""
-# name: (desktop or phone, how to get there). The ones on a map want --base and real weather.
+# where the night is at its best, and the names in it
+STARS = """async () => {
+  const b = S.bestOfNight(S.dateShown), nap = (ms) => new Promise((r) => setTimeout(r, ms));
+  S.pose({ heading: b.az, look: b.el, fov: 86 });
+  await S.loadFigures();
+  S.starMap(true);
+  for (let i = 0; i < 60; i++) S.stepNight(0.05);
+  // (the figures and the names fade in over the pictures that follow)
+  for (let i = 0; i < 12; i++) { S.settle(1); await nap(320); }
+  S.settle(12);
+  await nap(900);
+}"""
+SUNSET_CARD = "async () => { S.postcard(); for (let i = 0; i < 60 && !/^Saved/.test(S.cardNote?.textContent || \"\"); i++) await new Promise((r) => setTimeout(r, 500)); await new Promise((r) => setTimeout(r, 1200)); }"
+
+
+def glass(name, closer=0):
+    """Through the telescope, as far in as asked."""
+    return """async () => {
+      const on = (s) => { for (let i = 0; i < s * 20; i++) { S.stepFilms(0.05); S.stepNight(0.05); } };
+      S.lookCloser('%s'); await new Promise((r) => setTimeout(r, 6000)); on(7);
+      for (let i = 0; i < %d; i++) { S.nextStop(); on(4); }
+      S.settle(6);
+    }""" % (name, closer)
+
+
+# name: (desktop or phone, how to get there, True: a map or a forecast, which wants --base and real weather)
 PICTURES = {
-    "desktop-globe": (DESKTOP, on_map("#m=ecmwf&p=t2m&ll=26,-68,2.05", wait=7000)),
-    "desktop-mslp": (DESKTOP, on_map("#m=gfs&p=mslp&ll=42,-93,3.6")),
-    "desktop-wind": (DESKTOP, on_map("#m=hrrr&p=wind10&ll=39.5,-97,4.5", wait=6000)),
-    "desktop-lightning": (DESKTOP, on_map("#ll=1,-76,3.3", LIGHTNING, 20000)),
-    "desktop-fronts": (DESKTOP, on_map("#m=gfs&p=mslp&ll=41,-92,3.7", FRONTS, 6000)),
-    "desktop-regional": (DESKTOP, on_map("#m=hrrr&p=refc&ll=36.6,-76.9,6.8", CARD, 7000)),
-    "desktop-milkyway-globe": (DESKTOP, on_map("#m=ecmwf&p=t2m&ll=20,-120,0.8", CORE, 8000)),
-    "desktop-sounding": (DESKTOP, on_map("#m=best&p=t2m&ll=35.6,-82.5,6", PLACE + "mammatus.openForecast('sounding')", 6000)),
-    "desktop-sky": (there("America/Denver"), on_sky("storm", at=DENVER, sun=14, down=True, to=345, mode="side", name="Denver")),
-    "desktop-sky-night": (there("America/Denver"), on_sky("storm", FLASH, at=DENVER, sun=-22, down=True, to=345, mode="side", name="Denver")),
-    "desktop-sky-terrain": (DESKTOP, on_sky("fair", at=AVL, sun=24, down=True, off=100, mode="side", name="Asheville")),
-    "desktop-sky-islands": (DESKTOP, on_sky("stratus", at=AVL, sun=13, to=46, look=-3, fov=33, up=1.3, name="Asheville")),
-    "desktop-sky-ground": (there("Europe/Zurich"), on_sky("fair", at=ZERMATT, sun=9, down=True, to=228, look=13, fov=62, up=0.1, name="Zermatt")),
-    "desktop-sky-above": (there("America/Denver"), on_sky("towers", at=DENVER, sun=25, to=262, mode="side", zoom=0.66, pitch=-2, name="Denver")),
-    "desktop-sky-sunset": (DESKTOP, on_sky("fair", at=AVL, sun=1.0, down=True, off=7, look=15, fov=74, name="Asheville")),
-    "desktop-sky-dusk": (DESKTOP, on_sky("decks", at=AVL, sun=-1.5, down=True, off=4, mode="side", name="Asheville")),
-    "desktop-sky-overcast": (there("America/Los_Angeles"), on_sky("stratus", at=PUGET, sun=9, down=True, off=30, look=13, fov=72, name="Seattle")),
-    "desktop-sky-rain": (DESKTOP, on_sky("front", at=AVL, sun=22, down=True, off=100, look=24, fov=74, name="Asheville")),
-    "desktop-milkyway-sky": (DESKTOP, on_sky("clear", at=AVL, sun=-24, down=True, to=308, look=34, fov=82, name="Asheville")),
-    "mobile-map": (PHONE, on_map("#m=best&p=refc&ll=40.3,-73.8,4.7", wait=6000)),
-    "mobile-picker": (PHONE, on_map("#m=best&p=t2m&ll=36,-88,4.4", "mammatus.picker.toggle(true)", 1500)),
-    "mobile-fronts": (PHONE, on_map("#m=gfs&p=mslp&ll=41,-74,3.7", FRONTS, 6000)),
-    "mobile-globe": (PHONE, on_map("#m=ecmwf&p=t2m&ll=24,-70,0.95", wait=6000)),
-    "mobile-forecast": (PHONE, on_map("#m=best&p=t2m&ll=35.6,-82.5,6", PLACE + "mammatus.openForecast('forecast')", 6000)),
-    "mobile-sky": (PHONE, on_sky("fair", at=AVL, sun=7, down=True, off=14, look=14, fov=62, rays=28, name="Asheville")),
+    "desktop-sky": (there("America/Chicago"), on_sky("atlas-mammatus", at=KANSAS, sun=3.2, down=True, off=128, look=17, fov=74, name="Great Bend")),
+    "desktop-sky-fjord": (there("Pacific/Auckland"), on_sky("fair", at=MILFORD, sun=30, down=True, to=272, name="Milford Sound")),
+    "desktop-sky-sunset": (DESKTOP, on_sky("fair", at=AVL, sun=0.8, down=True, off=9, name="Asheville")),
+    "desktop-sky-side": (there("America/Denver"), on_sky("storm", at=DENVER, sun=14, down=True, to=345, mode="side", name="Denver")),
+    "desktop-sky-above": (DESKTOP, on_sky("fair", at=AVL, sun=9, down=True, off=34, look=-7, fov=70, up=2.7, name="Asheville")),
+    "desktop-sky-rain": (DESKTOP, on_sky("front", at=AVL, sun=22, down=True, off=100, name="Asheville")),
+    "desktop-sky-storm": (there("America/Denver"), on_sky("storm", FLASH, at=DENVER, sun=-22, down=True, to=345, mode="side", name="Denver")),
+    "desktop-sky-stars": (there("America/Denver"), on_sky("clear", STARS, at=MONUMENT, sun=-24, down=True, name="Monument Valley")),
+    "desktop-sky-jupiter": (DESKTOP, on_sky("clear", glass("Jupiter", 1), at=AVL, sun=-20, down=False, rays=4, name="Asheville")),
+    "desktop-sky-orion": (DESKTOP, on_sky("clear", glass("Orion Nebula"), at=AVL, sun=-46, down=True, rays=4, name="Asheville")),
+    "desktop-sky-aurora": (there("Europe/London"), on_sky("clear", at=QUIRAING, sun=-19, down=True, to=92, look=22, fov=88, name="Isle of Skye")),
+    "desktop-postcard": (there("Atlantic/Reykjavik"), on_sky("fair", SUNSET_CARD, at=KIRKJUFELL, sun=1.4, down=True, to=10, name="Kirkjufell")),
+    "desktop-learn": (DESKTOP, on_map("#learn=fronts", "mammatus.learn.open('fronts')", 5000)),
+    "desktop-globe": (DESKTOP, on_map("#m=ecmwf&p=t2m&ll=26,-68,2.05", wait=7000), True),
+    "desktop-where": (DESKTOP, on_map("#m=best&p=t2m&ll=35.6,-82.5,5", PLACE + "mammatus.showWhere('front')", 16000), True),
+    "desktop-wind": (DESKTOP, on_map("#m=hrrr&p=wind10&ll=39.5,-97,4.5", wait=6000), True),
+    "desktop-fronts": (DESKTOP, on_map("#m=gfs&p=mslp&ll=41,-92,3.7", FRONTS, 6000), True),
+    "desktop-lightning": (DESKTOP, on_map("#ll=1,-76,3.3", LIGHTNING, 20000), True),
+    "desktop-aurora": (DESKTOP, on_map("#ll=66,-70,1.9", "mammatus.showMap('aurora')", 7000), True),
+    "desktop-regional": (DESKTOP, on_map("#m=hrrr&p=t2m&ll=35.85,-82.75,7.5", CARD, 9000), True),
+    "desktop-forecast": (DESKTOP, on_map("#m=best&p=t2m&ll=35.6,-82.5,6", PLACE + "mammatus.openForecast('forecast')", 7000), True),
+    "desktop-sounding": (DESKTOP, on_map("#m=best&p=t2m&ll=35.6,-82.5,6", PLACE + "mammatus.openForecast('sounding'); (async () => { for (let i = 0; i < 80 && !document.querySelector('.drawer [aria-label=\"Skew-T diagram\"]'); i++) await new Promise((r) => setTimeout(r, 500)); })()", 3000), True),
+    "mobile-sky": (PHONE, on_sky("fair", at=AVL, sun=7, down=True, off=14, rays=28, name="Asheville")),
+    "mobile-sky-side": (PHONE, on_sky("towers", at=AVL, sun=30, down=True, to=345, mode="side", rays=28, name="Asheville")),
+    "mobile-learn": (PHONE, on_map("#learn=clouds", "mammatus.learn.open('clouds')", 5000)),
+    "mobile-settings": (PHONE, on_map("#m=best&p=t2m&ll=36,-88,4.4", HOME + ".then(() => mammatus.openSettings())", 3000)),
+    "mobile-map": (PHONE, on_map("#m=best&p=wind10&ll=39.5,-84,4.3", wait=7000), True),
+    "mobile-globe": (PHONE, on_map("#m=ecmwf&p=t2m&ll=24,-70,0.95", wait=6000), True),
+    "mobile-forecast": (PHONE, on_map("#m=best&p=t2m&ll=35.6,-82.5,6", PLACE + "mammatus.openForecast('forecast')", 7000), True),
+    "mobile-picker": (PHONE, on_map("#m=best&p=t2m&ll=36,-88,4.4", "mammatus.picker.toggle(true)", 1500), True),
 }
 
 
 def shots(pw, args, data_dir):
-    for name in args.names or PICTURES:
-        device, take = PICTURES[name if name in PICTURES else f"desktop-{name}"]
+    names = [n if n in PICTURES else f"desktop-{n}" for n in args.names] or [n for n, p in PICTURES.items() if (len(p) > 2) == (data_dir is None)]
+    for name in names:
+        device, take = PICTURES[name][:2]
         s = Shoot(pw, args.base, args.user, args.password, device, data_dir)
         try:
             take(s)
-            s.save(name if name in PICTURES else f"desktop-{name}")
+            s.save(name)
+        except Exception as exc:                                # (one that fails doesn't cost the others)
+            print(f"   {name} failed: {exc}", flush=True)
         finally:
             s.close()
 

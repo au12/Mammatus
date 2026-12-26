@@ -115,8 +115,11 @@ async def get_text(url: str, ok404: bool = False, **kw) -> str | None:
     return None if resp is None else resp.text
 
 
-async def get_bytes(url: str, ok404: bool = False, **kw) -> bytes | None:
+async def get_bytes(url: str, ok404: bool = False, heard: dict | None = None, **kw) -> bytes | None:
+    """The body; ``heard`` takes the headers it came with."""
     resp = await request("GET", url, ok404=ok404, **kw)
+    if resp is not None and heard is not None:
+        heard.update((k.lower(), v) for k, v in resp.headers.items())
     return None if resp is None else resp.content
 
 

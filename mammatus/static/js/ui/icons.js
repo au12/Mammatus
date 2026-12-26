@@ -74,6 +74,14 @@ const P = {
   mail: '<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="m4 7.5 8 6 8-6"/>',
   server: '<rect x="4" y="4.5" width="16" height="6" rx="1.5"/><rect x="4" y="13.5" width="16" height="6" rx="1.5"/><path d="M7.5 7.5h.1M7.5 16.5h.1M11 7.5h5.5M11 16.5h5.5"/>',
   lock: '<rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/><path d="M8.5 10.5V7.7a3.5 3.5 0 0 1 7 0v2.8M12 14.3v2"/>',
+  die: '<rect x="4" y="4" width="16" height="16" rx="4"/><g fill="currentColor" stroke="none"><circle cx="8.6" cy="8.6" r="1.45"/><circle cx="15.4" cy="8.6" r="1.45"/><circle cx="12" cy="12" r="1.45"/><circle cx="8.6" cy="15.4" r="1.45"/><circle cx="15.4" cy="15.4" r="1.45"/></g>',
+  sound: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.2 9.2a4 4 0 0 1 0 5.6M17.8 6.8a7.4 7.4 0 0 1 0 10.4"/>',
+  album: '<rect x="6.5" y="4" width="13.5" height="11.5" rx="1.6"/><path d="M4 8v10.4A1.6 1.6 0 0 0 5.6 20H16"/><path d="m8.8 13 3-3.4 2.2 2.2 1.6-1.6 2.2 2.8"/>',
+  scope: '<path d="m3.8 11.2 11.4-5.6 2.4 4.9-11.4 5.6z"/><path d="m15.2 5.6 2.2-1.1 2.4 4.9-2.2 1.1M9.8 14.4 7 20.5M11 13.8l3.4 6.7"/>',
+  iss: '<g transform="rotate(-24 12 12)"><path d="M2.5 9h5v6h-5zM16.5 9h5v6h-5z"/><path d="M7.5 12h9"/><rect x="10" y="9.4" width="4" height="5.2" rx="1.2" fill="currentColor" stroke="none"/></g>',
+  aurora: '<path d="M4 18c.6-4-.6-6.6.6-10.6M8.2 19c.8-5-1-8.4.8-14.4M12.6 18.4c1-4.6-.6-8 1-13.6M16.8 19c.7-4.4-.9-7 .7-11.8M20.4 17.6c.4-3-.4-5 .3-8"/>',
+  moonrise: '<path d="M14.6 13.6a5 5 0 0 1-5-7.6 5.3 5.3 0 1 0 7 7.2 5 5 0 0 1-2 .4z"/><path d="M4 20.5h16"/>',
+  moonset: '<path d="M14.6 11.6a5 5 0 0 1-5-7.6 5.3 5.3 0 1 0 7 7.2 5 5 0 0 1-2 .4z"/><path d="M4 20.5h16M12 14.6v3.6m-1.7-1.6 1.7 1.7 1.7-1.7"/>',
   house: '<path d="M4 11.5 12 4.5l8 7M6.5 9.7v9.8h11V9.7"/><path d="M10 19.5v-5h4v5"/>',
 };
 

@@ -153,7 +153,7 @@ export class Camera {
   }
 
   clampZoom(z) {
-    const max = this.mode === "globe" ? 9 : this.maxZoom;
+    const max = this.mode === "globe" && !this.close ? 9 : this.maxZoom;       // (close: on its way into the Sky view)
     if (!Number.isFinite(z)) return Number.isFinite(this.zoom) ? Math.max(this.minZoom, Math.min(max, this.zoom)) : 3.6;
     return Math.max(this.minZoom, Math.min(max, z));
   }

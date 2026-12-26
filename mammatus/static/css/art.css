@@ -65,3 +65,7 @@
 @keyframes a-pop { from { transform: scale(.6); opacity: 0; } to { transform: none; opacity: 1; } }
 .scene text { font-family: var(--font); }
 @media (prefers-reduced-motion: reduce) { .a-draw { stroke-dashoffset: 0; } .a-ping path, .a-pong path { opacity: .8; } }
+
+.a-glow { animation: a-glow 4.2s ease-in-out infinite; animation-delay: calc(var(--d, 0s) * -1); }
+@keyframes a-glow { 0%, 100% { filter: brightness(.75); } 50% { filter: brightness(1.35); } }
+@media (prefers-reduced-motion: reduce) { .a-glow { animation: none; } }

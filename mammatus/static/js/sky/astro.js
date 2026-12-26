@@ -141,6 +141,24 @@ export function planets(date, lat, lon) {
   });
 }
 
+// The same planets by themselves, with the sun: { Venus: { dir (toward it, equatorial), dist, sun (from it toward the sun) }, ..., sun }
+export function bodies(date) {
+  const d = daysJ2000(date), T = d / 36525, eps = 23.43928 * D, eq = (g, l) => [g[0] / l, (g[1] * Math.cos(eps) - g[2] * Math.sin(eps)) / l, (g[1] * Math.sin(eps) + g[2] * Math.cos(eps)) / l];
+  const E = heliocentric("Earth", T), out = { sun: eq(E.map((x) => -x), Math.hypot(...E)) };
+  for (const name of Object.keys(LOOKS)) {
+    const P = heliocentric(name, T), g = P.map((x, i) => x - E[i]), dist = Math.hypot(...g);
+    out[name] = { dir: eq(g, dist), dist, sun: eq(P.map((x) => -x), Math.hypot(...P)) };
+  }
+  return out;
+}
+// the direction of the moon among the stars, as seen from the middle of the Earth, and its distance (km)
+export function moonEq(date) {
+  const d = daysJ2000(date), M = wrap360(134.963 + 13.064993 * d) * D, F = wrap360(93.272 + 13.229350 * d) * D, Ms = wrap360(357.529 + 0.98560028 * d) * D, Dm = wrap360(297.850 + 12.190749 * d) * D;
+  const lam = 218.316 + 13.176396 * d + 6.289 * Math.sin(M) + 1.274 * Math.sin(2 * Dm - M) + 0.658 * Math.sin(2 * Dm) - 0.186 * Math.sin(Ms) + 0.214 * Math.sin(2 * M);
+  const { ra, dec } = eclToEq(lam, 5.128 * Math.sin(F), d);
+  return { dir: equatorial(ra, dec), dist: 385001 - 20905 * Math.cos(M) };
+}
+
 // where something fixed among the stars stands (right ascension, declination in degrees)
 export function horizontal(ra, dec, date, lat, lon) { return toHorizontal(ra, dec, lat, lon, daysJ2000(date)); }
 export function equatorial(ra, dec) { const a = ra * D, e = dec * D; return [Math.cos(e) * Math.cos(a), Math.cos(e) * Math.sin(a), Math.sin(e)]; }

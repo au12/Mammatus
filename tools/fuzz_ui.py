@@ -3,9 +3,10 @@
 Boots with randomized (and corrupted) saved preferences, saved views and deep links, then runs
 random sequences of real interactions: taps, drags, pinches, wheel zooms, double taps, long
 presses, keys, the rail, the quick maps, the map list (pinning and sorting), what is drawn on the map,
-the timeline, the forecast pages, search, Learn and its game, the settings pages, the welcome and the
-tour, the Sky view and all its controls, resizes, going offline and hiding/showing the page. After every
-step it checks invariants:
+the timeline, the forecast pages, search, Learn and its game, *Show me where*, the settings pages, the
+welcome and the tour, the Sky view and all its controls (the balloon, the wheel, the telescope, trips to
+other skies, postcards), resizes, going offline and hiding/showing the page. After every step it checks
+invariants:
 
   - no uncaught exceptions or console errors
   - the camera is finite and in range, and no pointer is left stuck in the gesture tracker
@@ -121,7 +122,7 @@ def rand_prefs(rng: random.Random) -> dict:
     if rng.random() < 0.4:
         p["quickMaps"] = rng.choice([["radar", "t2m", "t2m", "nope"], ["snow10"], [], ["sat:globalir", "wind10", "cape"], ["<b>"]])
     # (someone who has met this version already, or is met by the welcome)
-    p["seen"] = rng.choice(["1.7", "1.7", "1.7", "1.2", None, 7])
+    p["seen"] = rng.choice(["2.0", "2.0", "2.0", "1.7", None, 7])
     return p
 
 
@@ -136,7 +137,8 @@ def rand_hash(rng: random.Random) -> str:
     return rng.choice(["", "#m=gfs&p=mslp", "#m=hrrr&p=refc&f=6", "#layer=radar", "#ll=35.6,-82.5,7", "#ll=999,999,999",
                        "#ll=NaN,1,2", "#ll=1,2,1e309", "#point=999", "#alert=x", "#m=gfs&r=1999010100&p=t2m", "#model=gfs&run=bad",
                        "#m=bogus&p=t2m", "#f=-5&m=gfs", "#m=best&p=ptype", "#m=best&p=zzz&t=1e99", "#m=best&p=t2m&t=-4", "#go=sky", "#go=forecast",
-                       "#go=learn", "#go=nowhere", "#sky=35.6,-82.55", "#sky=999,x", "#p=%E2%9C%93", "#" + "a" * 500])
+                       "#go=learn", "#go=nowhere", "#sky=35.6,-82.55", "#sky=999,x", "#sky=35.6,-82.55&at=1e99&look=x,y",
+                       f"#sky=35.6,-82.55&at={int(time.time()) + 90000}&look=250,14", "#sky=64.94,-23.3&at=-5&look=1e9,-1e9", "#learn=storms", "#learn=cloud:Cb", "#learn=zzz", "#p=%E2%9C%93", "#" + "a" * 500])
 
 
 class Fuzzer:
@@ -332,14 +334,26 @@ class Fuzzer:
         self.click_any(".modal-back.set .closex")
 
     def a_welcome(self):
-        self.page.evaluate("import('/js/ui/welcome.js').then((m) => { document.querySelector('.welcome')?.remove(); document.querySelector('.tour')?.remove(); m.%s(window.mammatus); })"
-                           % self.rng.choice(["welcome", "tour"]))
-        self.page.wait_for_timeout(350)
-        for _ in range(self.rng.randint(1, 9)):
-            self.click_any(".welcome .btn.primary, .welcome .seg button, .welcome .link, .tour-b .btn, .tour-b .link")
-            self.page.wait_for_timeout(120)
-        self.page.evaluate("document.querySelector('.welcome')?.remove()")
+        if self.rng.random() < 0.5:
+            self.page.evaluate("import('/js/ui/welcome.js').then((m) => { document.querySelector('.welcome')?.remove(); m.welcome(window.mammatus); })")
+            self.page.wait_for_timeout(350)
+            for _ in range(self.rng.randint(1, 5)):
+                self.click_any(".welcome .btn, .welcome .seg button, .welcome .link")
+                self.page.wait_for_timeout(120)
+            self.page.evaluate("document.querySelector('.welcome')?.remove()")
+        else:
+            # the tour: on at once, or left to do its thing for a while, or stopped in the middle of it
+            self.page.evaluate("(n) => { window.mammatus.startTour(n); }", self.rng.choice([0, 1, 2, 3, 4]))
+            for _ in range(self.rng.randint(1, 4)):
+                self.page.wait_for_timeout(self.rng.choice([200, 1500, 5000]))
+                self.click_any(".demo .btn, .demo .link")
         self.page.keyboard.press("Escape")
+
+    def a_where(self):
+        # "Show me where", for one of the things that can be asked for
+        self.page.evaluate("(w) => { window.mammatus.showWhere(w); }", self.rng.choice(["front", "low", "high", "wind", "snow", "ice", "fog", "jet", "fuel", "lightning", "aurora", "echo"]))
+        self.page.wait_for_timeout(self.rng.randint(200, 4000))
+        self.click_any(".pointcard button, .toast button")
 
     def a_timeline(self):
         r = self.rng.random()
@@ -415,20 +429,56 @@ class Fuzzer:
             self.page.evaluate(f"window.mammatus.openSky({{ lat: {lat:.3f}, lon: {lon:.3f}, name: 'fuzz' }})")
             self.page.wait_for_timeout(rng.randint(200, 2500))
             return
-        what = rng.choice(["mode", "zoom", "drag", "point", "key", "play", "step", "moment", "day", "strip", "tap", "height", "menu", "list", "compass", "exit"])
-        if what == "mode":
-            self.click_any(".sky-modes .md") or self.page.keyboard.press(rng.choice(["g", "f", "s"]))
+        what = rng.choice(["side", "side", "balloon", "zoom", "drag", "point", "key", "play", "step", "moment", "moment", "day", "strip", "strip", "tap", "height",
+                           "menu", "list", "die", "find", "telescope", "postcard", "starmap", "why", "exit"])
+        if what == "side":
+            self.click_any(".sky-column .sidebtn") or self.page.keyboard.press("g")
+        elif what == "balloon":
+            if rng.random() < 0.5:
+                self.click_any(".sky-alt .fly, .sky-alt .land")
+            else:
+                box = self.page.locator(".sky-alt .scale").first.bounding_box() if self.page.locator(".sky-alt .scale").count() else None
+                if box:
+                    x = box["x"] + box["width"] / 2
+                    self.page.mouse.move(x, box["y"] + rng.uniform(0, box["height"]))
+                    self.page.mouse.down()
+                    self.page.mouse.move(x, box["y"] + rng.uniform(-30, box["height"] + 30), steps=rng.randint(1, 6))
+                    self.page.mouse.up()
+        elif what == "die":
+            # off to another sky, and perhaps out of the trip again before it is over
+            self.click_any(".sky-die")
+            self.page.wait_for_timeout(rng.randint(100, 6000))
+            if rng.random() < 0.4:
+                self.page.keyboard.press("Escape")
+        elif what == "find":
+            self.page.evaluate("(k) => { window.mammatus.skies.find(k).then((r) => r.spots.length && window.mammatus.seekCloud(k, r.spots, 0)).catch(() => {}); }", rng.choice(["Cu", "Cb", "Ci", "mammatus", "Fg"]))
+            self.page.wait_for_timeout(rng.randint(100, 5000))
+        elif what == "telescope":
+            self.page.evaluate("(n) => { const S = window.mammatus.sky; Promise.resolve(S.seekThing?.(n)).then(() => S.isOpen && S.lookCloser?.(n)).catch((e) => { setTimeout(() => { throw e; }); }); }", rng.choice(["Moon", "Jupiter", "Saturn", "Orion Nebula", "Space station", "Aurora", "Polaris", "nothing"]))
+            self.page.wait_for_timeout(rng.randint(200, 3000))
+            self.click_any(".sky-pill button")
+        elif what == "postcard":
+            self.page.keyboard.press("p")
+            self.page.wait_for_timeout(rng.randint(300, 4000))
+            self.click_any(".pcard-foot .btn:has-text('Copy'), .shelf .btn, .shelf .shelf-c")
+            self.page.keyboard.press("Escape")
+        elif what == "starmap":
+            self.click_any(".sky-column .starmap") or self.page.keyboard.press("c")
+        elif what == "why":
+            self.click_any(".pl-why .btn")
         elif what == "moment":
-            self.click_any(".sky-day .moment:not([disabled])")
+            self.click_any(".sky-dock .mo")
         elif what == "day":
-            self.click_any(".sky-day .day")
+            self.click_any(".sky-dock .clk")
+            self.page.wait_for_timeout(250)
+            self.click_any(".sky-days button")
         elif what == "strip":
-            box = self.page.locator(".sky-day .strip").first.bounding_box() if self.page.locator(".sky-day .strip").count() else None
+            box = self.page.locator(".sky-dock .strip").first.bounding_box() if self.page.locator(".sky-dock .strip").count() else None
             if box:
                 y = box["y"] + box["height"] / 2
                 self.page.mouse.move(box["x"] + rng.uniform(0, box["width"]), y)
                 self.page.mouse.down()
-                self.page.mouse.move(box["x"] + rng.uniform(-40, box["width"] + 40), y, steps=5)
+                self.page.mouse.move(box["x"] + rng.uniform(-40, box["width"] + 40), y, steps=rng.choice([1, 5]))      # (let go with speed, it rolls on)
                 self.page.mouse.up()
         elif what == "tap":
             x, y = self.map_point()
@@ -438,14 +488,14 @@ class Fuzzer:
         elif what == "height":
             self.page.evaluate(f"window.mammatus.sky.flyTo?.({rng.choice([0, 0.4, 2.5, 9, 13, 99, -3])})")
         elif what == "menu":
-            self.click_any(".sky-head .iconbtn")
+            self.click_any(".sky-head [aria-label='More']")
             self.page.wait_for_timeout(200)
             self.click_any(".sky-menu button")
             self.page.keyboard.press("Escape")
         elif what == "list":
-            self.click_any(".sky-up button")
-        elif what == "compass":
-            self.click_any(".sky-compass")
+            self.click_any(".sky-place .pl-say")
+            self.page.wait_for_timeout(200)
+            self.click_any(".pl-list button")
         elif what == "zoom":
             self.page.mouse.move(*self.map_point())
             self.page.mouse.wheel(0, rng.choice([-900, -300, 300, 900]))
@@ -455,13 +505,13 @@ class Fuzzer:
             lat, lon = rng.uniform(-84, 84), rng.uniform(-180, 180)
             self.page.evaluate(f"window.mammatus.sky.setPoint({{ lat: {lat:.3f}, lon: {lon:.3f}, name: 'fuzz' }})")
         elif what == "key":
-            self.page.keyboard.press(rng.choice(["+", "-", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "g", "f", "s", "n", "c", "h", "h", " "]))
+            self.page.keyboard.press(rng.choice(["+", "-", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Shift+ArrowRight", "g", "f", "s", "n", "c", "h", "h", " ", "Escape"]))
         elif what == "play":
             # the day playing past (clouds carried from hour to hour), perhaps left running
-            self.click_any(".sky-day .play")
+            self.click_any(".sky-dock .play")
             self.page.wait_for_timeout(rng.randint(300, 2500))
             if rng.random() < 0.6:
-                self.click_any(".sky-day .play")
+                self.click_any(".sky-dock .play, .sky-dock .speeds button")
         elif what == "step":
             # hours stepped faster than any change between them can finish
             for _ in range(rng.randint(2, 7)):
@@ -521,7 +571,7 @@ class Fuzzer:
 
     ACTIONS = ["a_tap", "a_drag", "a_drag", "a_pinch", "a_wheel", "a_double_tap", "a_two_finger_tap", "a_quick_zoom",
                "a_long_press", "a_key", "a_rail", "a_rail", "a_chips", "a_picker", "a_picker", "a_layers", "a_legend", "a_timeline", "a_fab",
-               "a_drawer", "a_search", "a_learn", "a_settings", "a_welcome", "a_resize", "a_offline", "a_hide", "a_hash", "a_pointcard",
+               "a_drawer", "a_search", "a_learn", "a_where", "a_settings", "a_welcome", "a_resize", "a_offline", "a_hide", "a_hash", "a_pointcard",
                "a_api_junk", "a_sky", "a_sky", "a_sky"]
 
 

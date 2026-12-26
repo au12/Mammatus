@@ -140,9 +140,9 @@ class GFS(Model):
         return list(range(0, 121)) + list(range(123, 385, 3))
 
 
-def _gfs_url(base: str):
+def _gfs_url(base: str, grid: str = "0p25"):
     def url(product: str, run: datetime, fhr: int) -> str:
-        return f"{base}/gfs.{run:%Y%m%d}/{run:%H}/atmos/gfs.t{run:%H}z.pgrb2.0p25.f{fhr:03d}"
+        return f"{base}/gfs.{run:%Y%m%d}/{run:%H}/atmos/gfs.t{run:%H}z.pgrb2.{grid}.f{fhr:03d}"
     return url
 
 
@@ -235,6 +235,18 @@ def build_registry() -> dict[str, Model]:
             Source("nomads", _gfs_url("https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod"), ".idx"),
         ],
     )
+    # The same forecast on its half-degree grid, every three hours: the whole planet's clouds in 18 MB (data/planet.py).
+    # Not one of the models people choose from; it is there when the GFS is.
+    gfs05 = GFS(
+        id="gfs05", name="GFS", short="GFS", desc="Global Forecast System · 0.5°",
+        kind="global", color="#4fd1c5", cycle_hours=6, lookback_cycles=4, keep_runs=3,
+        idx_kind="wgrib", publish_delay_min=200,
+        sources=[
+            Source("aws", _gfs_url("https://noaa-gfs-bdp-pds.s3.amazonaws.com", "0p50"), ".idx"),
+            Source("google", _gfs_url("https://storage.googleapis.com/global-forecast-system", "0p50"), ".idx"),
+            Source("nomads", _gfs_url("https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod", "0p50"), ".idx"),
+        ],
+    )
     ec_dir = "ifs/0p25/oper"
     ecmwf = ECMWF(
         id="ecmwf", name="ECMWF IFS", short="ECMWF",
@@ -259,7 +271,7 @@ def build_registry() -> dict[str, Model]:
             Source("ecmwf", _ec_url("https://data.ecmwf.int/forecasts", ai_dir), ""),
         ],
     )
-    return {m.id: m for m in (hrrr, rrfs, gfs, ecmwf, aifs)}
+    return {m.id: m for m in (hrrr, rrfs, gfs, gfs05, ecmwf, aifs)}
 
 
 REGISTRY = build_registry()

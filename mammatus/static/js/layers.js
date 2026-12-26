@@ -39,6 +39,9 @@ export function bestSteps(app, product, now = Date.now()) {
   return steps;
 }
 
+// the colors a source is drawn in
+export const cmapOf = (s, catalog) => (s?.type === "radar" ? "mrms" : s?.type === "aurora" ? "aurora" : s?.type === "model" ? catalog.products.find((p) => p.id === s.product)?.cmap : null) || null;
+
 const MODEL_RES = { hrrr: 3000 / 6371229, rrfs: 3000 / 6371229, gfs: 0.25 * DEG, ecmwf: 0.25 * DEG, aifs: 0.25 * DEG, mrms: 0.02 * DEG };
 
 export class Layers extends EventTarget {
@@ -95,6 +98,9 @@ export class Layers extends EventTarget {
     } else if (src.type === "radar") {
       const { times } = await get("/radar/times?hours=2");
       steps = times.map((s) => ({ id: s, stamp: s, time: stampDate(s) }));
+    } else if (src.type === "aurora") {
+      const { times } = await get("/aurora/times");
+      steps = times.map((s) => ({ id: s, stamp: s, time: stampDate(s) }));
     } else if (src.type === "sat") {
       const { times } = await get(`/sat/${src.product}/times?count=12`);
       steps = times.map((s) => ({ id: s, stamp: s, time: satDate(s) }));
@@ -129,6 +135,7 @@ export class Layers extends EventTarget {
   pickLod(current = this.lod) {
     const s = this.source;
     if (!s) return 1;
+    if (s.type === "aurora") return 0;
     const res = MODEL_RES[s.type === "radar" ? "mrms" : this.modelOf()] || 0.25 * DEG;
     const cam = this.r.camera;
     const pxPerCell = res * cam.derived().kg;
@@ -147,19 +154,21 @@ export class Layers extends EventTarget {
     const s = this.source;
     if (s.type === "model") return `/api/frame/${this.modelOf(step)}/${this.runOf(step)}/${varId}/${step.fhr}?lod=${lod}`;
     if (s.type === "radar") return `/api/radar/frame/${step.stamp}?lod=${lod}`;
+    if (s.type === "aurora") return `/api/aurora/frame/${step.stamp}`;
     return null;
   }
 
   key(step, lod, varId, extra = "") {
     const s = this.source;
     if (s.type === "model") return `${this.modelOf(step)}/${this.runOf(step)}/${varId}/${step.fhr}/${lod}${extra}`;
-    return `radar/${step.stamp}/${lod}`;
+    return `${s.type}/${step.stamp}/${lod}`;
   }
 
   fillVar() {
     const s = this.source;
     if (s?.type === "model") return this.product()?.fill;
     if (s?.type === "radar") return "mrms";
+    if (s?.type === "aurora") return "aurora";
     return null;
   }
 
@@ -202,7 +211,7 @@ export class Layers extends EventTarget {
   applyField(entry, crossfade) {
     const h = entry.header;
     const s = this.source;
-    const cmapId = s.type === "radar" ? "mrms" : this.product().cmap;
+    const cmapId = cmapOf(s, this.app.catalog);
     const cm = this.colormap(cmapId);
     const kind = h.kind === "vector" ? 1 : h.kind === "category" ? 2 : 0;
     const f = {

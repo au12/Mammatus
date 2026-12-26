@@ -9,7 +9,7 @@ import { Sounding } from "./sounding.js";
 import { Overview } from "./overview.js";
 import { meteogramFor, digest } from "../forecast.js";
 import { toastError } from "./toast.js";
-import { full, ago } from "../time.js";
+import { full, ago, zoneOf } from "../time.js";
 import { fmt } from "../units.js";
 
 const TABS = [["forecast", "Overview"], ["charts", "Every model"], ["sounding", "Sounding"], ["alerts", "Alerts"]];
@@ -70,7 +70,7 @@ export class Drawer {
     this.pick.disabled = !place;
     if (place && p) {
       this.title.textContent = saved?.name || p.name || fmtLatLon(p.lat, p.lon);
-      this.sub.textContent = `${fmtLatLon(p.lat, p.lon)}${p.elev != null ? ` · ${fmt("height", p.elev)}` : ""}`;
+      this.sub.textContent = `${this.app.landOf(p)}${p.elev != null ? ` · ${fmt("height", p.elev)} up` : ""}`;
       this.star.style.display = "";
       this.star.innerHTML = icon(saved ? "starFill" : "star", 18);
       this.star.style.color = saved ? "var(--warn)" : "";
@@ -116,7 +116,7 @@ export class Drawer {
       h("div", { class: "row", style: { justifyContent: "center", marginTop: "14px" } }, h("button", { class: "btn primary", onclick: () => this.app.search.open({ forecast: true }) }, h("span", { html: icon("search", 16) }), "Find a place"), h("button", { class: "btn", onclick: () => this.app.locate({ tab: "forecast" }) }, h("span", { html: icon("locate", 16) }), "Where I am")));
     if (saved.length) {
       const list = h("div", { class: "list", style: { marginTop: "16px", textAlign: "left" } });
-      for (const p of saved) list.append(h("button", { class: "item", onclick: () => this.app.selectPoint({ ...p }, { fly: true, tab: this.tab }) }, h("div", {}, h("b", {}, p.name), h("small", {}, fmtLatLon(p.lat, p.lon))), h("span", { html: icon("right", 16) })));
+      for (const p of saved) list.append(h("button", { class: "item", onclick: () => this.app.selectPoint({ ...p }, { fly: true, tab: this.tab }) }, h("div", {}, h("b", {}, p.name), h("small", {}, this.app.landOf(p))), h("span", { html: icon("right", 16) })));
       el.append(list);
     }
     return el;
@@ -172,7 +172,7 @@ export class Drawer {
         const snd = new Sounding(app, box);
         this.views.forEach((v) => v.destroy?.());
         this.views = [snd];
-        snd.set(data, app.currentTime().getTime());
+        snd.set(data, app.currentTime().getTime(), zoneOf(p));
       } catch (err) {
         if (err.name !== "AbortError") box.replaceChildren(h("div", { class: "warnbox" }, err.message));
       }
@@ -227,15 +227,15 @@ export class Drawer {
     const app = this.app;
     const pts = app.points;
     if (!pts.length) {
-      this.body.append(h("div", { class: "empty" }, h("div", { html: logoSVG({ size: 48 }) }), "No saved places yet. Tap the map, then the star, to save one.",
-        h("div", { style: { marginTop: "14px" } }, h("button", { class: "btn", onclick: () => app.locate() }, h("span", { html: icon("locate", 16) }), "Use my location"))));
+      this.body.append(h("div", { class: "empty" }, h("div", { html: logoSVG({ size: 48 }) }), "No saved places yet.",
+        h("div", { class: "row", style: { justifyContent: "center", marginTop: "14px" } }, h("button", { class: "btn primary", onclick: () => app.choosePlace(() => this.show("places")) }, h("span", { html: icon("search", 16) }), "Choose a place"), h("button", { class: "btn", onclick: () => app.locate({ save: true, then: () => this.show("places") }) }, h("span", { html: icon("locate", 16) }), "Use my location"))));
       return;
     }
     const list = h("div", { class: "list" });
-    for (const p of pts) {
+    for (const [k, p] of pts.entries()) {
       const val = app.layers.current ? app.layers.sample(p.lon, p.lat) : null;
       list.append(h("div", { class: "item", style: { gridTemplateColumns: "1fr auto auto" } },
-        h("button", { style: { textAlign: "left" }, onclick: () => app.selectPoint({ ...p }, { fly: true, tab: "forecast" }) }, h("b", {}, p.name), h("small", {}, fmtLatLon(p.lat, p.lon))),
+        h("button", { style: { textAlign: "left" }, onclick: () => app.selectPoint({ ...p }, { fly: true, tab: "forecast" }) }, h("b", {}, k ? null : h("span", { class: "homeic", title: "Home: the place the app opens on", html: icon("house", 15) }), p.name), h("small", {}, `${k ? "" : "Home · "}${app.landOf(p)}`)),
         h("span", { class: "val num" }, val ? app.formatSample(val) : ""),
         h("button", { class: "closex", title: "Remove", html: icon("trash", 16), onclick: async (e) => {
           e.stopPropagation();

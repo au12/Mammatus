@@ -1,22 +1,29 @@
 // Small WebGL2 helpers.
 
-export function compile(gl, vsSrc, fsSrc, defines = [], feedback = null) {
+export function compile(gl, vsSrc, fsSrc, defines = [], feedback = null) { return finish(gl, begin(gl, vsSrc, fsSrc, defines, feedback)); }
+
+// Hands a program to the driver without waiting for it: many can be under way side by side. finish() waits for one and
+// says what went wrong, if anything did.
+export function begin(gl, vsSrc, fsSrc, defines = [], feedback = null) {
   const pre = defines.map((d) => `#define ${d}\n`).join("");
-  const inject = (src) => src.replace(/^(#version 300 es\n)/, `$1${pre}`);
-  const vs = shader(gl, gl.VERTEX_SHADER, inject(vsSrc));
-  const fs = shader(gl, gl.FRAGMENT_SHADER, inject(fsSrc));
-  const prog = gl.createProgram();
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
+  const make = (type, src) => { const s = gl.createShader(type), full = src.replace(/^(#version 300 es\n)/, `$1${pre}`); gl.shaderSource(s, full); gl.compileShader(s); return { s, src: full }; };
+  const vs = make(gl.VERTEX_SHADER, vsSrc), fs = make(gl.FRAGMENT_SHADER, fsSrc), prog = gl.createProgram();
+  gl.attachShader(prog, vs.s);
+  gl.attachShader(prog, fs.s);
   if (feedback) gl.transformFeedbackVaryings(prog, feedback, gl.INTERLEAVED_ATTRIBS);
   gl.linkProgram(prog);
+  return { prog, parts: [vs, fs] };
+}
+
+export function finish(gl, { prog, parts }) {
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    const log = gl.getProgramInfoLog(prog);
+    let why = null;
+    for (const { s, src } of parts) if (!why && !gl.getShaderParameter(s, gl.COMPILE_STATUS)) why = `shader compile failed: ${gl.getShaderInfoLog(s)}\n${src.split("\n").map((l, i) => `${String(i + 1).padStart(4)} ${l}`).join("\n")}`;
+    why ||= `program link failed: ${gl.getProgramInfoLog(prog)}`;
     gl.deleteProgram(prog);
-    throw new Error(`program link failed: ${log}`);
+    throw new Error(why);
   }
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
+  for (const { s } of parts) gl.deleteShader(s);
   const uniforms = {};
   const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
   for (let i = 0; i < n; i++) {
@@ -31,19 +38,6 @@ export function compile(gl, vsSrc, fsSrc, defines = [], feedback = null) {
     attribs[info.name] = gl.getAttribLocation(prog, info.name);
   }
   return { prog, uniforms, attribs };
-}
-
-function shader(gl, type, src) {
-  const s = gl.createShader(type);
-  gl.shaderSource(s, src);
-  gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-    const log = gl.getShaderInfoLog(s);
-    const lines = src.split("\n").map((l, i) => `${String(i + 1).padStart(4)} ${l}`).join("\n");
-    gl.deleteShader(s);
-    throw new Error(`shader compile failed: ${log}\n${lines}`);
-  }
-  return s;
 }
 
 export function texture(gl, opts = {}) {

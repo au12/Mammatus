@@ -51,7 +51,7 @@ SPECIES = ("cw", "ci", "rw", "sn", "gr")
 EA = ("entire atmosphere", "entire atmosphere (considered as a single layer)")
 
 GENERA = {
-    "Fg": "Fog", "St": "Stratus", "Sc": "Stratocumulus", "Cu": "Cumulus", "TCu": "Towering cumulus",
+    "Fg": "Fog", "St": "Stratus", "Sc": "Stratocumulus", "Cu": "Cumulus", "TCu": "Cumulus congestus",
     "Cb": "Cumulonimbus", "Ns": "Nimbostratus", "Ac": "Altocumulus", "As": "Altostratus",
     "Ci": "Cirrus", "Cs": "Cirrostratus", "Cc": "Cirrocumulus",
 }
@@ -69,7 +69,10 @@ _F2D = {
 _F2D_CAM = {
     **_F2D, "cbase": W("HGT", "cloud base"), "ltng": W("LTNG", "entire atmosphere"),
 }
-_NEAREST = {"cbase", "ctop"}     # fields with holes: never blend across them
+# A model on a coarse grid can't draw a shower or a thunderstorm, it only counts them: how much they rain on average, and
+# how high they reach (see add_storms).
+_F2D_COARSE = {**_F2D, "cprat": W("CPRAT", "surface"), "cctop": W("PRES", "convective cloud top level")}
+_NEAREST = {"cbase", "ctop", "cctop"}     # fields with holes: never blend across them
 # Temperature and wind are smooth in the vertical, and their messages are the big ones (0.6 MB each for
 # HRRR, where a hydrometeor level is a tenth of that): a few levels, joined in log-pressure, place the
 # pressure surfaces to within about 20 m.
@@ -96,7 +99,10 @@ SKY_MODELS = {
     "rrfs": SkyModel("rrfs", "prslev", {"cw": "CLMR", "ci": "ICMR", "rw": "RWMR", "sn": "SNMR", "gr": "GRLE"},
                      _F2D_CAM, 128, 28),
     "gfs": SkyModel("gfs", None, {"cw": "CLMR", "ci": "ICMR", "rw": "RWMR", "sn": "SNMR", "gr": "GRLE"},
-                    _F2D, 16, 6, frac3d="TCDC", resolved=False),
+                    _F2D_COARSE, 16, 6, frac3d="TCDC", resolved=False),
+    # the same on its half-degree grid, for skies all over the world (planet.py)
+    "gfs05": SkyModel("gfs05", None, {"cw": "CLMR", "ci": "ICMR", "rw": "RWMR", "sn": "SNMR", "gr": "GRLE"},
+                      _F2D_COARSE, 16, 6, frac3d="TCDC", resolved=False),
 }
 
 
@@ -262,6 +268,116 @@ def add_precip(box: Box, top: float, rate_mmh, *, snow: bool = False, floor: flo
         target[k] = np.maximum(target[k], wc * fade)
 
 
+# --------------------------------------------------------------------------- showers and storms a coarse model only counts
+
+SITE_KM = 15.0          # one place in every square this wide where a storm could stand
+CORE_RAIN = 28.0        # mm/h: what falls under one, averaged over its core
+
+
+def _chance(j: int, i: int, epoch: int, n: int) -> list[float]:
+    """The same few random numbers for the same spot of the Earth at the same hour, whoever looks from wherever."""
+    x = (j * 73856093 ^ i * 19349663 ^ epoch * 83492791) & 0xFFFFFFFF
+    out = []
+    for _ in range(n):
+        x = (x + 0x9E3779B9) & 0xFFFFFFFF
+        z = ((x ^ (x >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+        z = ((z ^ (z >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+        out.append(((z ^ (z >> 16)) & 0xFFFFFFFF) / 4294967296.0)
+    return out
+
+
+def storm_sites(lat: float, lon: float, epoch: int, rate, reach: float = 75.0) -> list[dict]:
+    """Where a coarse model's convective rain falls from, around a place: [{x, y (km), w (strength), r (km)}].
+
+    ``rate(x, y)``: the rain (mm/h) the model has there on average; ``epoch``: hours since 1970. The storms stand at fixed
+    spots of the Earth, as many as it takes to rain that much. Each spot has its turn for some hours, no two in step, so
+    that most of them stand through the change from one forecast hour to the next.
+    """
+    out = []
+    dlat = SITE_KM / 111.195
+    for j in range(math.floor((lat - reach / 111.195) / dlat), math.floor((lat + reach / 111.195) / dlat) + 1):
+        dlon = SITE_KM / (111.195 * max(math.cos(math.radians((j + 0.5) * dlat)), 0.05))
+        half = reach / SITE_KM * dlon
+        for i in range(math.floor((lon - half) / dlon), math.floor((lon + half) / dlon) + 1):
+            a, b, c, d, e = _chance(j, i, (epoch + int(9 * _chance(j, i, 0, 1)[0])) // 9, 5)
+            y = ((j + 0.15 + 0.7 * b) * dlat - lat) * 111.195
+            x = ((i + 0.15 + 0.7 * c) * dlon - lon) * 111.195 * math.cos(math.radians(lat))
+            if a < min(0.6, rate(x, y) / CORE_RAIN * SITE_KM ** 2 / 95.0):
+                out.append({"x": x, "y": y, "w": 0.6 + 0.5 * d, "r": 3.4 + 2.4 * e})
+    return out
+
+
+def add_storms(box: Box, sites: list[dict], top: float, base: float, frz: float) -> None:
+    """Showers (tops under about 8 km) or thunderstorms (above) at the given places: towers, their rain, and an anvil
+    streaming away on the wind up there. Heights in metres over the ground at the point."""
+    j, i = np.mgrid[0:N, 0:N].astype(np.float32)
+    x, y = (i - (N - 1) / 2) * CELL_KM, (j - (N - 1) / 2) * CELL_KM
+    tower, dome, anvil, roof = (np.zeros((N, N), np.float32) for _ in range(4))
+    ku = min(NZ - 1, max(0, int(top / DZ) - 3))
+    u, v = float(box.u[ku]), float(box.v[ku])
+    speed = math.hypot(u, v)
+    ux, uy = (u / speed, v / speed) if speed > 1 else (1.0, 0.0)
+    grown = float(smoothstep(7500.0, 10000.0, top))          # an anvil needs a top that freezes and spreads
+    for c in sites:
+        dx, dy = x - c["x"], y - c["y"]
+        t = np.exp(-(dx * dx + dy * dy) / (2 * c["r"] ** 2))
+        high = base + (top - base) * (0.72 + 0.28 * min(1.0, c["w"]))
+        dome = np.where(t > tower, base + (high - base) * np.sqrt(np.clip(t * 1.3, 0, 1)), dome)
+        tower = np.maximum(tower, t)
+        if grown > 0:
+            reach = (14.0 + 1.5 * min(speed, 30.0)) * (0.6 + 0.5 * c["w"])
+            along, across = (dx * ux + dy * uy) / reach, -dx * uy + dy * ux
+            wide = c["r"] * 1.7 * (1.0 + 1.2 * np.clip(along, 0, 1))
+            a = np.exp(-(across / wide) ** 2) * smoothstep(-0.35, 0.0, along) * (1 - smoothstep(0.55, 1.0, along)) * grown
+            roof = np.where(a > anvil, high, roof)
+            anvil = np.maximum(anvil, a)
+    zk = ZC[:, None, None]
+    body = np.clip(tower * 1.7, 0, 1) * (tower > 0.2)
+    inside = (zk + DZ / 2 > base) & (zk < dome) & (body > 0)
+    icy = np.clip((box.t[:, None, None] - 263.0) / -20.0, 0.0, 1.0)
+    box.frac = np.where(inside, np.maximum(box.frac, body[None]), box.frac)
+    box.liq = np.where(inside, np.maximum(box.liq, 1.1 * (1 - icy) * (0.4 + 0.6 * np.clip((zk - base) / 3000.0, 0, 1))), box.liq)
+    box.ice = np.where(inside, np.maximum(box.ice, 0.45 * icy), box.ice)
+    box.cum = np.where(inside, 1.0, box.cum)
+    sheet = (zk > roof - 2300.0) & (zk < roof) & (anvil > 0.08)
+    box.frac = np.where(sheet, np.maximum(box.frac, np.clip(anvil * 1.25, 0, 1)[None]), box.frac)
+    box.ice = np.where(sheet, np.maximum(box.ice, 0.3), box.ice)
+    box.cum = np.where(sheet & ~inside, 0.1, box.cum)
+    core = CORE_RAIN * 1.9 * np.clip(tower * 1.35 - 0.3, 0, 1) * (0.5 + 0.5 * grown)
+    if frz > 300.0:
+        add_precip(box, min(frz, top - 1000.0), core)
+    else:
+        add_precip(box, min(3000.0, top - 500.0), core * 0.25, snow=True)
+    refc = np.where(tower > 0.05, (38.0 + 24.0 * grown) * np.clip(tower * 1.25, 0, 1) - 5.0, -99.0).astype(np.float32)
+    old = box.maps.get("refc")
+    box.maps["refc"] = refc if old is None else np.maximum(np.nan_to_num(old, nan=-99.0), refc)
+    if grown > 0.3:
+        old = box.maps.get("ltng")
+        flash = (3.5 * grown * np.clip(tower - 0.4, 0, 1)).astype(np.float32)
+        box.maps["ltng"] = flash if old is None else np.maximum(np.nan_to_num(old), flash)
+
+
+def _counted_storms(blk: Block, box: Box, f2: dict, lat: float, lon: float, epoch: int) -> None:
+    rate = np.nan_to_num(f2["cprat"]) * 3600.0
+    if float(rate.max()) < 0.12:
+        return
+    zr, lnp, mid = box.maps.pop("_zr"), box.maps.pop("_lnp"), N // 2
+    tops = f2["cctop"]
+    tops = tops[np.isfinite(tops) & (tops > 5000.0) & (rate > 0.05)]
+    if not len(tops):
+        return
+    top = float(np.interp(math.log(float(np.percentile(tops, 25))), lnp[::-1], zr[::-1]))
+    if top < 2800.0:
+        return
+    spread = max(0.0, float(f2["t2m"][mid, mid] - f2.get("d2m", f2["t2m"] - 5.0)[mid, mid]))
+    base = float(np.clip(125.0 * spread, 350.0, 2600.0))
+    warm = np.nonzero(box.t > 273.15)[0]
+    at = lambda x, y: float(rate[min(N - 1, max(0, round(y / CELL_KM + (N - 1) / 2))), min(N - 1, max(0, round(x / CELL_KM + (N - 1) / 2)))])  # noqa: E731
+    sites = storm_sites(lat, lon, epoch, at)
+    if sites:
+        add_storms(box, sites, top, base, float(ZC[warm[-1]]) if len(warm) else 0.0)
+
+
 # --------------------------------------------------------------------------- cloud layers
 
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -343,7 +459,7 @@ def classify(cover, liq, ice, rain, snow, cum, t, sfc: dict, base0: float | None
         # a stratiform rain shield can be deep and reflective too: it needs lightning or convection
         if deep and (ltng > 0.25 or (refc >= 45 and conv > 0.4) or (conv > 0.6 and cape > 800 and t_top < 243)):
             genus = "Cb"
-            species = "with anvil" if (top_ice > 0.8 and top >= 8000) else None
+            species = "capillatus incus" if (top_ice > 0.8 and top >= 8000) else None        # (with an icy anvil)
         elif base < 2500 and depth >= 2500 and conv >= 0.55:
             genus, species = "TCu", "congestus"
         elif depth >= 2500 and base < 3000 and (cov >= 0.8 or precip in ("rain", "snow")) and (base < 2000 or precip in ("rain", "snow")) and (cov >= 0.5):
@@ -362,7 +478,7 @@ def classify(cover, liq, ice, rain, snow, cum, t, sfc: dict, base0: float | None
         elif base >= 6000 or (base >= 4500 and icef > 0.6 and t_base < 248.0):
             if cov >= 0.8 and depth >= 700:
                 genus = "Cs"
-            elif conv >= 0.65 and depth < 700:
+            elif conv >= 0.5 and depth <= 1300:
                 genus = "Cc"
             else:
                 genus = "Ci"
@@ -466,6 +582,34 @@ def decode_wc(code: np.ndarray) -> np.ndarray:
     return np.where(c > 0, np.power(10.0, (c - 1.0) / 253.0 * 4.5 - 4.0), 0.0).astype(np.float32)
 
 
+def pouches(vol: np.ndarray, aux: np.ndarray, mammatus: float) -> dict | None:
+    """Where mammatus can be seen from the point, by the rule the browser hangs them by (sky/data.js): under solid ice
+    with clear air below it. over: how strong they are overhead (0..1); near: the strongest within 16 miles, x and y km
+    from the point; base: how high they hang, m. None where there are none to speak of."""
+    a, icy = aux[..., 0].astype(np.int16), (aux[..., 0] > 18) & (vol[..., 1] >= vol[..., 0])
+    has = icy[20:].any(axis=0)
+    if mammatus <= 0 or not has.any():
+        return None
+    k = np.where(has, NZ - 1 - np.argmax(icy[::-1], axis=0), 0)
+    for q in range(NZ - 1, 18, -1):                    # (down to where that ice begins)
+        k = np.where(has & (k == q) & (a[q - 1] > 18), q - 1, k)
+    clear = np.concatenate([np.zeros((1, N, N), np.int16), np.cumsum(a < 8, axis=0, dtype=np.int16)])
+    pick = lambda c, lv: np.take_along_axis(c, lv[None], axis=0)[0]  # noqa: E731
+    ok = has & (pick(clear, k) - pick(clear, np.maximum(k - 6, 0)) >= 5) & (k * DZ >= 5000)
+    solid = np.clip((pick(a, k) / 255.0 - 0.35) / 0.5, 0.0, 1.0)
+    s = np.where(ok, np.minimum(1.0, decode_wc(pick(vol[..., 1], k)) * 25.0 + 0.3) * solid * solid * (3 - 2 * solid), 0.0) * mammatus
+    pad = np.pad(s, 1, mode="edge")
+    s = sum(pad[1 + j:1 + j + N, 1 + i:1 + i + N] for j in (-1, 0, 1) for i in (-1, 0, 1)) / 9.0
+    jj, ii = np.mgrid[0:N, 0:N]
+    x, y = (ii - (N - 1) / 2) * CELL_KM, (jj - (N - 1) / 2) * CELL_KM
+    d = np.hypot(x, y)
+    seen = np.where((d < 26.0) & ok, s * (1.0 - d / 90.0), 0.0)
+    j, i = np.unravel_index(int(np.argmax(seen)), seen.shape)
+    if seen[j, i] < 0.2:
+        return None
+    return {"over": round(float(s[d < 7.0].mean()), 2), "near": round(float(seen[j, i]), 2), "x": round(float(x[j, i]), 1), "y": round(float(y[j, i]), 1), "base": round(float(k[j, i] * DZ))}
+
+
 def pack(box: Box, header: dict) -> bytes:
     """Classify the box and encode it for the browser."""
     base, top, cloud = cloud_bounds(box)
@@ -531,6 +675,12 @@ def pack(box: Box, header: dict) -> bytes:
             near_cell |= (ii - ci) ** 2 + (jj - cj) ** 2 <= (30.0 / CELL_KM) ** 2
         share = float((over & near_cell).sum()) / max(1.0, float(near_cell.sum()))
         mammatus = float(np.clip(share * 3.0, 0.0, 1.0)) * float(smoothstep(0.25, 0.8, float(score.max())))
+        # The ice spread out over the point by a storm close by is that storm's anvil: part of a cumulonimbus, not a
+        # cirrostratus or a cirrus of its own.
+        if share > 0.1 and over[near[1:]].mean() > 0.5 and any(math.hypot(c["x"], c["y"]) < 50.0 for c in cells):
+            for ly in layers:
+                if ly["genus"] in ("Ci", "Cs", "As") and ly["phase"] == "ice" and ly["base"] >= 5000 and ly["top"] - ly["base"] >= 900:
+                    ly["anvil"] = True
 
     # ---- spread cloud properties past the cloud's own edge, so the texture filter never blends
     # them with "no cloud"; the fraction (and the base/top cut-offs) decide where cloud really is
@@ -569,7 +719,7 @@ def pack(box: Box, header: dict) -> bytes:
         "profile": {"t": [round(float(x), 1) for x in box.t], "u": [round(float(x), 1) for x in box.u],
                     "v": [round(float(x), 1) for x in box.v]},
         "terrain": [int(x) for x in np.rint(np.clip(box.terrain, -3000, 6000)).ravel()],
-        "cells": cells, "mammatus": round(mammatus, 2),
+        "cells": cells, "mammatus": round(mammatus, 2), "mam": pouches(vol, aux, mammatus),
         "precip": {"kind": "none" if rain_g + snow_g < 3e-3 else "snow" if snow_g > rain_g else "rain",
                    "wc": round(rain_g + snow_g, 3)},
         "occ": [round(float(x), 2) for x in occ],
@@ -595,6 +745,13 @@ def unpack(blob: bytes) -> tuple[dict, np.ndarray, np.ndarray]:
 
 
 # --------------------------------------------------------------------------- boxes from layer cloud cover
+
+def sight(liq, rain, snow):
+    """How far one can see (m), the way a model's visibility diagnostic does it: the light lost to the cloud water, rain
+    and snow in the lowest level (g/m3; Kunkel, Stoelinga and Warner), under a ceiling for clear air."""
+    beta = 144.7 * np.power(liq, 0.88) + 2.24 * np.power(rain, 0.75) + 10.36 * np.power(snow, 0.7776)
+    return np.minimum(24000.0, 3912.0 / np.maximum(beta, 1e-6))
+
 
 def _cum_from_cape(cape) -> np.ndarray:
     return 0.2 + 0.7 * smoothstep(60.0, 900.0, cape)
@@ -806,7 +963,7 @@ class Block:
     v: np.ndarray | None = None
 
 
-def box_from_block(blk: Block, lat: float, lon: float, sm: SkyModel) -> Box:
+def box_from_block(blk: Block, lat: float, lon: float, sm: SkyModel, epoch: int = 0) -> Box:
     ri, rj = box_targets(blk.grid, blk.region, lat, lon)
     f2 = {k: bilinear(a, ri, rj, nearest=k in _NEAREST) for k, a in blk.f2.items()}
     mid = N // 2
@@ -829,10 +986,14 @@ def box_from_block(blk: Block, lat: float, lon: float, sm: SkyModel) -> Box:
         box = _box_from_levels(blk, sm, ri, rj, f2, elev, lcc, cbase, cape, lon)
     box.terrain = (orog - elev).astype(np.float32)
     box.elev = elev
-    box.maps = {"cape": cape, "cbase": cbase, "ctop": ctop}
+    box.maps = {**box.maps, "cape": cape, "cbase": cbase, "ctop": ctop}
     for k in ("refc", "ltng"):
         if k in f2:
             box.maps[k] = f2[k]
+    if not sm.resolved and "cprat" in f2 and "cctop" in f2 and "_zr" in box.maps:
+        _counted_storms(blk, box, f2, lat, lon, epoch)
+    box.maps.pop("_zr", None)
+    box.maps.pop("_lnp", None)
     point = lambda k, d=None: (float(np.nanmean(f2[k][c4])) if k in f2 and np.isfinite(f2[k][c4]).any() else d)  # noqa: E731
     box.sfc = {
         "t2m": t2m, "d2m": point("d2m"), "psfc": (point("psfc") or 101325.0) / 100.0, "vis": point("vis"),
@@ -842,24 +1003,28 @@ def box_from_block(blk: Block, lat: float, lon: float, sm: SkyModel) -> Box:
     cb = point("cbase")
     box.sfc["ceil"] = None if cb is None else cb - elev
     if box.sfc.get("vis") is None:
-        # what the model's visibility diagnostic does: extinction by the cloud water, rain and snow in the
-        # lowest level (Kunkel; Stoelinga and Warner), under a clear-air ceiling
-        lw, rw, sw = (float(a[c4].mean()) for a in (box.liq[0] * box.frac[0], box.rain[0], box.snow[0]))
-        beta = 144.7 * lw ** 0.88 + 2.24 * rw ** 0.75 + 10.36 * sw ** 0.7776
-        box.sfc["vis"] = float(min(24000.0, 3912.0 / max(beta, 1e-6)))
+        box.sfc["vis"] = float(sight(*(float(a[c4].mean()) for a in (box.liq[0] * box.frac[0], box.rain[0], box.snow[0]))))
     return box
 
 
-def _box_from_levels(blk: Block, sm: SkyModel, ri, rj, f2, elev, lcc, cbase, cape, lon: float) -> Box:
+def cloud_columns(blk: Block, sample, f2: dict, elev, lcc, cbase, cape, sheet: bool = True) -> dict:
+    """The clouds over any set of places in a block, on the box's levels: [NZ, ...] arrays of cloud water, ice, rain and
+    snow, cover, how cumuliform it is, and temperature.
+
+    ``sample`` picks the places out of a [L, h, w] field; the 2D fields come picked already. ``sheet``: the places are
+    the N x N columns of a box, neighbours of one another (a broken field of cloud then counts as heaped).
+    """
     L = len(blk.levels)
     p = blk.levels.astype(np.float32) * 100.0            # Pa, descending
     lnp = np.log(p)
-    q = {sp: np.maximum(bilinear(a.astype(np.float32), ri, rj), 0.0) for sp, a in blk.q.items()}
+    shape = np.shape(f2["orog"])
+    dims = (slice(None),) + (None,) * len(shape)
+    q = {sp: np.maximum(sample(a), 0.0) for sp, a in blk.q.items()}
     # temperature on every hydrometeor level (it is fetched on fewer)
-    tl = bilinear(blk.t.astype(np.float32), ri, rj)
+    tl = sample(blk.t)
     lnpt = np.log(blk.tlev.astype(np.float32) * 100.0)
     order = np.argsort(lnpt)
-    t = np.empty((L, N, N), np.float32)
+    t = np.empty((L, *shape), np.float32)
     for lev in range(L):
         idx = np.clip(np.searchsorted(lnpt[order], lnp[lev]), 1, len(order) - 1)
         a, b = order[idx - 1], order[idx]
@@ -867,25 +1032,27 @@ def _box_from_levels(blk: Block, sm: SkyModel, ri, rj, f2, elev, lcc, cbase, cap
         t[lev] = tl[a] * (1 - w) + tl[b] * w
     # heights of the pressure levels: hypsometric equation, anchored at the surface
     psfc = np.nan_to_num(f2["psfc"], nan=101325.0)
-    orog = f2["orog"]
-    z = np.empty((L, N, N), np.float32)
-    z[0] = orog + RD / G0 * 0.5 * (t[0] + f2["t2m"]) * np.log(psfc / p[0])
+    z = np.empty((L, *shape), np.float32)
+    z[0] = f2["orog"] + RD / G0 * 0.5 * (t[0] + f2["t2m"]) * np.log(psfc / p[0])
     for lev in range(1, L):
         z[lev] = z[lev - 1] + RD / G0 * 0.5 * (t[lev] + t[lev - 1]) * (lnp[lev - 1] - lnp[lev])
     zr = z - elev                                         # relative to the ground at the point
 
+    # where each of the box's levels lies between two of the model's
+    zk = ZC[dims]
+    lev = np.zeros((NZ, *shape), np.int8)
+    for k in range(L):
+        lev += zk >= zr[k][None]
+    inside = (lev >= 1) & (lev < L)
+    lo = np.clip(lev - 1, 0, L - 2).astype(np.intp)
+    z0, z1 = np.take_along_axis(zr, lo, 0), np.take_along_axis(zr, lo + 1, 0)
+    w = np.where(inside, (zk - z0) / np.maximum(z1 - z0, 1.0), 0.0).astype(np.float32)
+
     def to_grid(a, edge=False):
-        out = np.zeros((NZ, N, N), np.float32)
-        zk = ZC[:, None, None]
-        for lev in range(L - 1):
-            lo, hi = zr[lev][None], zr[lev + 1][None]
-            w = (zk - lo) / np.maximum(hi - lo, 1.0)
-            m = (w >= 0) & (w < 1)
-            out = np.where(m, a[lev][None] * (1 - w) + a[lev + 1][None] * w, out)
+        out = np.take_along_axis(a, lo, 0) * (1 - w) + np.take_along_axis(a, lo + 1, 0) * w
         if edge:
-            out = np.where(zk < zr[0][None], a[0][None], out)
-            out = np.where(zk >= zr[-1][None], a[-1][None], out)
-        return out
+            return np.where(inside, out, np.where(lev < 1, a[0][None], a[-1][None]))
+        return np.where(inside, out, 0.0)
 
     # cloudiness is decided on the model's own levels, then interpolated and sharpened, so a cloud
     # edge sits halfway between a cloudy level and a clear one instead of smearing across the gap
@@ -893,63 +1060,58 @@ def _box_from_levels(blk: Block, sm: SkyModel, ri, rj, f2, elev, lcc, cbase, cap
     frac_l = smoothstep(4e-7, 4e-6, q["cw"] + q["ci"] + 0.35 * q["sn"] * cold_l)
     frac_i = to_grid(frac_l)
     tg = to_grid(t, edge=True)
-    pg = np.exp(to_grid(np.broadcast_to(lnp[:, None, None], (L, N, N)), edge=True))
+    pg = np.exp(to_grid(np.broadcast_to(lnp[dims], (L, *shape)), edge=True))
     rho = pg / (RD * np.maximum(tg, 150.0)) * 1000.0      # g of air per m3 ... times kg/kg = g/m3
     # Thompson microphysics files most ice aloft under "snow": where it is cold that is cloud to the eye
     cold = np.clip((268.0 - tg) / 15.0, 0.0, 1.0)
     qc, qi, qs = to_grid(q["cw"]), to_grid(q["ci"]), to_grid(q["sn"])
     qcloud_i = qi + 0.35 * qs * cold
-    box = empty_box(float(f2["t2m"][N // 2, N // 2]), elev)
     inc_l = np.maximum(frac_i, 0.1)                     # interpolation toward a clear level dilutes the water
-    box.liq = qc * rho / inc_l
-    box.ice = qcloud_i * rho / inc_l
-    box.rain = to_grid(q["rw"]) * rho
-    box.snow = (qs * (1.0 - cold) + to_grid(q["gr"])) * rho
+    liq = qc * rho / inc_l
+    ice = qcloud_i * rho / inc_l
+    rain = to_grid(q["rw"]) * rho
+    snow = (qs * (1.0 - cold) + to_grid(q["gr"])) * rho
     qcl = qc + qcloud_i
     frac = smoothstep(0.3, 0.7, frac_i)
     if blk.frac3 is not None:
-        f3 = np.clip(to_grid(bilinear(blk.frac3.astype(np.float32), ri, rj)), 0.0, 1.0)
+        f3 = np.clip(to_grid(sample(blk.frac3)), 0.0, 1.0)
         frac = np.maximum(f3, 0.6 * smoothstep(1e-6, 1e-5, qcl))
         inc = np.maximum(frac, 0.12)                      # grid mean -> in-cloud water
-        box.liq, box.ice = box.liq / inc, box.ice / inc
-    box.frac = frac.astype(np.float32)
-
-    mid = N // 2
-    box.t = tg[:, mid - 1:mid + 1, mid - 1:mid + 1].mean(axis=(1, 2)).astype(np.float32)
-    if blk.u is not None:
-        uu, vv = bilinear(blk.u.astype(np.float32), ri, rj)[:, mid, mid], bilinear(blk.v.astype(np.float32), ri, rj)[:, mid, mid]
-        s = blk.grid.spec
-        if s["type"] == "lambert":                        # grid-relative -> earth-relative (NCEP convention)
-            alpha = _lambert(blk.grid)["n"] * math.radians(((lon - s["lov"] + 180.0) % 360.0) - 180.0)
-            ca, sa = math.cos(alpha), math.sin(alpha)
-            uu, vv = ca * uu + sa * vv, -sa * uu + ca * vv
-        zc = zr[:, mid, mid]
-        zw = np.interp(np.log(blk.wlev.astype(np.float32) * 100.0)[::-1], lnp[::-1], zc[::-1])[::-1]
-        o = np.argsort(zw)
-        box.u = np.interp(ZC, zw[o], uu[o]).astype(np.float32)
-        box.v = np.interp(ZC, zw[o], vv[o]).astype(np.float32)
+        liq, ice = liq / inc, ice / inc
+    frac = frac.astype(np.float32)
 
     # ---- how cumuliform: instability near the ground, lapse rate aloft, broken fields over sheets
     cum_low = _cum_from_cape(cape)[None]
-    gamma = np.zeros((NZ, N, N), np.float32)
+    gamma = np.zeros((NZ, *shape), np.float32)
     gamma[2:-2] = (tg[:-4] - tg[4:]) / (4 * DZ / 1000.0)
     cum_hi = 0.1 + 0.6 * smoothstep(6.2, 8.2, gamma)
-    zk = ZC[:, None, None]
     # cloud that grows unbroken out of the low levels (a tower) keeps its low-level character aloft
-    started = np.logical_or.accumulate((box.frac > 0.3) & (zk < 2500.0), axis=0)
-    broken = np.logical_or.accumulate(started & (box.frac < 0.1), axis=0)
+    started = np.logical_or.accumulate((frac > 0.3) & (zk < 2500.0), axis=0)
+    broken = np.logical_or.accumulate(started & (frac < 0.1), axis=0)
     rooted = (started & ~broken).astype(np.float32)
     low_w = np.clip(np.maximum(1.0 - (zk - 2500.0) / 1500.0, 0.0) + 0.7 * rooted * (cum_low > 0.5), 0.0, 1.0)
     cum = cum_low * low_w + cum_hi * (1 - low_w)
-    pad = np.pad(box.frac, ((0, 0), (2, 2), (2, 2)), mode="edge")
-    blur = sum(pad[:, a:a + N, b:b + N] for a in range(5) for b in range(5)) / 25.0
-    cum = np.clip(cum + 0.35 * np.clip(1.0 - blur, 0.0, 1.0) * (box.frac > 0.06), 0.0, 1.0)
-    ice_share = box.ice / (box.ice + box.liq + 1e-9)
-    box.cum = (cum * (1.0 - 0.75 * ice_share * (tg < 243.0))).astype(np.float32)
+    if sheet:
+        pad = np.pad(frac, ((0, 0), (2, 2), (2, 2)), mode="edge")
+        blur = sum(pad[:, a:a + N, b:b + N] for a in range(5) for b in range(5)) / 25.0
+    else:
+        blur = frac
+    cum = np.clip(cum + 0.35 * np.clip(1.0 - blur, 0.0, 1.0) * (frac > 0.06), 0.0, 1.0)
+    # ice draws cloud out into threads and veils, but for a thin sheet high in air that cools quickly with height: that
+    # one breaks up into grains and ripples (a mackerel sky)
+    run = np.zeros((NZ, *shape), np.int16)
+    for k in range(NZ):
+        run[k] = np.where(frac[k] > 0.06, (run[k - 1] if k else 0) + 1, 0)
+    for k in range(NZ - 2, -1, -1):
+        run[k] = np.where((run[k] > 0) & (run[k + 1] > 0), run[k + 1], run[k])
+    # (a coarse model's thinnest layer is a kilometre deep)
+    grain = smoothstep(7.0, 7.8, gamma) * (run * DZ <= (900.0 if blk.frac3 is None else 1300.0)) * (zk > 5500.0)
+    ice_share = ice / (ice + liq + 1e-9)
+    cum = (cum * (1.0 - 0.75 * ice_share * (tg < 243.0) * (1.0 - grain))).astype(np.float32)
 
     # ---- fair-weather cumulus the model keeps sub-grid: cover in the low-cloud field, nothing resolved
     k3 = int(3000 / DZ)
-    resolved_low = box.frac[:k3].max(axis=0)
+    resolved_low = frac[:k3].max(axis=0)
     sub = np.where(resolved_low < 0.3, lcc, 0.0)
     if float(sub.max()) > 0.03:
         t2, d2 = f2["t2m"], f2.get("d2m", f2["t2m"] - 5.0)
@@ -962,15 +1124,38 @@ def _box_from_levels(blk: Block, sm: SkyModel, ri, rj, f2, elev, lcc, cbase, cap
         depth = np.clip((pbl + (f2["orog"] - elev) - b + 350.0) if pbl is not None
                         else 350.0 + 1000.0 * smoothstep(100.0, 1200.0, cape), 300.0, 1500.0)
         for k in range(k3 + 6):
-            inside = (ZC[k] + DZ / 2 > b) & (ZC[k] - DZ / 2 < b + depth) & (sub > 0.03)
+            here = (ZC[k] + DZ / 2 > b) & (ZC[k] - DZ / 2 < b + depth) & (sub > 0.03)
             hf = np.clip((ZC[k] - b) / depth, 0.0, 1.0)
-            box.frac[k] = np.where(inside, np.maximum(box.frac[k], sub), box.frac[k])
-            box.liq[k] = np.where(inside, np.maximum(box.liq[k], 0.12 + 0.35 * hf), box.liq[k])
-            box.cum[k] = np.where(inside, 1.0, box.cum[k])
+            frac[k] = np.where(here, np.maximum(frac[k], sub), frac[k])
+            liq[k] = np.where(here, np.maximum(liq[k], 0.12 + 0.35 * hf), liq[k])
+            cum[k] = np.where(here, 1.0, cum[k])
     # nothing below the ground
     under = (zk + DZ / 2) < (f2["orog"] - elev)[None]
-    for a in (box.liq, box.ice, box.rain, box.snow, box.frac):
+    for a in (liq, ice, rain, snow, frac):
         a[under] = 0.0
+    return {"liq": liq, "ice": ice, "rain": rain, "snow": snow, "frac": frac, "cum": cum, "t": tg, "zr": zr, "lnp": lnp}
+
+
+def _box_from_levels(blk: Block, sm: SkyModel, ri, rj, f2, elev, lcc, cbase, cape, lon: float) -> Box:
+    c = cloud_columns(blk, lambda a: bilinear(a, ri, rj), f2, elev, lcc, cbase, cape)
+    box = empty_box(float(f2["t2m"][N // 2, N // 2]), elev)
+    for k in ("liq", "ice", "rain", "snow", "frac", "cum"):
+        setattr(box, k, c[k])
+    mid = N // 2
+    box.maps = {"_zr": c["zr"][:, mid, mid], "_lnp": c["lnp"]}
+    box.t = c["t"][:, mid - 1:mid + 1, mid - 1:mid + 1].mean(axis=(1, 2)).astype(np.float32)
+    if blk.u is not None:
+        uu, vv = bilinear(blk.u, ri, rj)[:, mid, mid], bilinear(blk.v, ri, rj)[:, mid, mid]
+        s = blk.grid.spec
+        if s["type"] == "lambert":                        # grid-relative -> earth-relative (NCEP convention)
+            alpha = _lambert(blk.grid)["n"] * math.radians(((lon - s["lov"] + 180.0) % 360.0) - 180.0)
+            ca, sa = math.cos(alpha), math.sin(alpha)
+            uu, vv = ca * uu + sa * vv, -sa * uu + ca * vv
+        zc = c["zr"][:, mid, mid]
+        zw = np.interp(np.log(blk.wlev.astype(np.float32) * 100.0)[::-1], c["lnp"][::-1], zc[::-1])[::-1]
+        o = np.argsort(zw)
+        box.u = np.interp(ZC, zw[o], uu[o]).astype(np.float32)
+        box.v = np.interp(ZC, zw[o], vv[o]).astype(np.float32)
     return box
 
 
@@ -1092,6 +1277,7 @@ class SkyService:
         self._sem = asyncio.Semaphore(3)
         self._lock = threading.Lock()
         self._pool = None
+        self.planet = None          # the whole world's clouds around now (planet.py sets this)
         self.stats = {"frames": 0, "blocks": 0, "bytes_downloaded": 0}
 
     @property
@@ -1121,19 +1307,29 @@ class SkyService:
         if hit is not None:
             self._out.move_to_end(key)
             return hit
-        blk = await self._block(sm, run, fhr, lat, lon, detail)
-        loop = asyncio.get_running_loop()
-        model = REGISTRY[model_id]
-        valid = (parse_run(run) + timedelta(hours=fhr)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        header = {"model": model_id, "source": model.short, "attribution": model.attribution, "run": run, "fhr": fhr,
-                  "valid": valid, "estimated": False, "detail": detail, "lat": lat, "lon": lon}
-
-        def build() -> bytes:
-            return pack(box_from_block(blk, lat, lon, sm), header)
-
-        out = await loop.run_in_executor(self.pool, build)
+        world = None
+        if self.planet and model_id == "gfs05" and abs(lat) < 86:
+            world = self.planet.mapped(run, fhr) or ((await self.planet.step(run, fhr)).block if self.planet.near(run, fhr) else None)
+        blk = world or await self._block(sm, run, fhr, lat, lon, detail)
+        out = await asyncio.get_running_loop().run_in_executor(self.pool, self._build, sm, blk, run, fhr, lat, lon)
         self._remember(self._out, key, out, 96)
         self.stats["frames"] += 1
+        return out
+
+    def _build(self, sm: SkyModel, blk: Block, run: str, fhr: int, lat: float, lon: float) -> bytes:
+        model = REGISTRY[sm.id]
+        valid = (parse_run(run) + timedelta(hours=fhr)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        header = {"model": sm.id, "source": model.short, "attribution": model.attribution, "run": run, "fhr": fhr,
+                  "valid": valid, "estimated": False, "detail": 1, "lat": lat, "lon": lon}
+        return pack(box_from_block(blk, lat, lon, sm, epoch=int((parse_run(run) + timedelta(hours=fhr)).timestamp()) // 3600), header)
+
+    def world_frame(self, step, lat: float, lon: float) -> bytes:
+        """A frame out of the whole world's file, kept for whoever asks for it next (called on a worker thread)."""
+        key = ("gfs05", step.run, step.fhr, lat, lon, 1)
+        out = self._out.get(key)
+        if out is None:
+            out = self._build(SKY_MODELS["gfs05"], step.block, step.run, step.fhr, lat, lon)
+            self._remember(self._out, key, out, 160)
         return out
 
     async def estimated(self, om_model: str, when: float, lat: float, lon: float) -> bytes:

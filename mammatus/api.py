@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import time
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -20,18 +20,20 @@ from . import __version__
 from .alerts import DEFAULT_RULE_MODELS, METRICS, clean_rule_params, push_endpoint_allowed
 from .auth import CurrentUser, require_admin, require_user
 from .config import settings
+from .data.aurora import ATTRIBUTION as AURORA_SOURCE
 from .data.catalog import (
     COLORMAPS, METEOGRAM_MODELS, PRODUCT_INDEX, PRODUCTS, REGIONS, SOUNDING_MODELS, VARS, var_models,
 )
 from .data.derive import NotAvailable
 from .data.http import FetchError
+from .data import planet as PLANET
 from .data import sky as SKY
 from .data import terrain as TERRAIN
 from .data.models import REGISTRY
 from .data.openmeteo import RateLimited
 from .data.satellite import ATTRIBUTION as SAT_ATTRIBUTION, PRODUCTS as SAT_PRODUCTS
 from .db import get_db
-from .security import new_token, token_digest
+from .security import RateLimiter, new_token, token_digest
 
 log = logging.getLogger("mammatus.api")
 router = APIRouter(prefix="/api")
@@ -90,7 +92,7 @@ def catalog(request: Request, user: CurrentUser = Depends(require_user)):
         "metrics": {k: {"label": v["label"], "unit": v["unit"], "agg": v["agg"]} for k, v in METRICS.items()},
         "sky": {"models": [m for m in ("hrrr", "rrfs", "gfs") if m in enabled],
                 "estimated": [{"id": k, "name": v} for k, v in SKY.ESTIMATED_MODELS.items()],
-                "terrain": s.terrain.enabled},
+                "terrain": s.terrain.enabled, "planet": s.planet.enabled},
         "tz": settings.display_tz,
         "vapid": s.vapid.public_b64,
     }
@@ -125,6 +127,21 @@ async def frame(model: str, run: str, var: str, fhr: int, request: Request, lod:
 
 
 # --------------------------------------------------------------------------- observations
+
+@router.get("/aurora/times")
+async def aurora_times(request: Request, user: CurrentUser = Depends(require_user)):
+    """The aurora as a map: one, for the next half hour or so."""
+    f = await svc(request).aurora.frame()
+    return {"times": [time.strftime("%Y%m%d-%H%M%S", time.gmtime(f[1]))] if f else [], "src": AURORA_SOURCE}
+
+
+@router.get("/aurora/frame/{stamp}")
+async def aurora_frame(stamp: str, request: Request, user: CurrentUser = Depends(require_user)):
+    f = await svc(request).aurora.frame()
+    if not f:
+        raise HTTPException(503, "NOAA's aurora data isn't in right now")
+    return Response(f[0], media_type="application/octet-stream", headers={"Content-Encoding": "gzip", "Cache-Control": "private, max-age=120", "Vary": "Accept-Encoding"})
+
 
 @router.get("/radar/times")
 async def radar_times(request: Request, hours: float = Query(2.0, ge=0.5, le=4), user: CurrentUser = Depends(require_user)):
@@ -330,11 +347,13 @@ async def sky_frame(model: str, run: str, fhr: int, request: Request,
                     detail: int = Query(1, ge=0, le=1), user: CurrentUser = Depends(require_user)):
     """The box of atmosphere above a point for one model hour (cloud water, layers, wind, terrain)."""
     s = svc(request)
-    if model not in SKY.SKY_MODELS or model not in s.models_enabled:
+    # (gfs05: the same global forecast on a coarser grid, for the skies people are taken to; every third hour of it)
+    listed = "gfs" if model == "gfs05" else model
+    if model not in SKY.SKY_MODELS or listed not in s.models_enabled:
         raise HTTPException(404, "No sky data from this model")
-    if not re.fullmatch(r"\d{10}", run) or not (0 <= fhr <= 400):
+    if not re.fullmatch(r"\d{10}", run) or not (0 <= fhr <= 400) or (model == "gfs05" and fhr % 3):
         raise HTTPException(400, "Bad request")
-    steps = s.runs.steps(model, run)
+    steps = s.runs.steps(listed, run)
     if not steps:
         raise HTTPException(404, "Run not available")
     if fhr not in steps:
@@ -360,6 +379,72 @@ async def sky_estimated(request: Request, lat: float = Query(..., ge=-89, le=89)
     return _sky_response(blob, 900)
 
 
+# -- other skies: where a cloud stands right now, and trips to skies worth seeing (data/planet.py, data/trips.py)
+
+SKY_KINDS = (*PLANET.KIND, "mammatus")
+
+
+@router.get("/sky/planet")
+async def sky_planet(request: Request, user: CurrentUser = Depends(require_user)):
+    """Somebody is about to ask for one: has the world's clouds counted in the background."""
+    s = svc(request)
+    if s.planet.enabled:
+        s.planet.wake()
+    return {"on": s.planet.enabled}
+
+
+@router.get("/sky/find/{kind}")
+async def sky_find(kind: str, request: Request, ahead: bool = False, user: CurrentUser = Depends(require_user)):
+    """Where a kind of cloud stands right now, or (ahead) the next time it does in daylight."""
+    s = svc(request)
+    if kind not in SKY_KINDS:
+        raise HTTPException(404, "No such cloud")
+    if not s.planet.enabled:
+        raise HTTPException(404, "The global model (GFS) is turned off on this server")
+    try:
+        return {"next": await s.planet.ahead(kind)} if ahead else await s.planet.find(kind)
+    except (NotAvailable, FetchError) as exc:
+        raise _upstream_error(exc)
+
+
+class SurpriseIn(BaseModel):
+    want: Literal["stars", "sunset", "aurora"] | None = None
+
+
+@router.post("/sky/surprise")
+async def sky_surprise(body: SurpriseIn, request: Request, user: CurrentUser = Depends(require_user)):
+    """The next trip from this person's deck, or the best one there is of a particular kind."""
+    s = svc(request)
+    if not s.planet.enabled:
+        raise HTTPException(404, "The global model (GFS) is turned off on this server")
+    try:
+        return await (s.trips.pick(user.id, body.want) if body.want else s.trips.deal(user.id))
+    except (NotAvailable, FetchError) as exc:
+        raise _upstream_error(exc)
+
+
+@router.get("/sky/aurora")
+async def sky_aurora(request: Request, user: CurrentUser = Depends(require_user)):
+    """The aurora over the whole Earth, and the outlook for the next three days."""
+    return _sky_response(await svc(request).aurora.packed(), 300)
+
+
+@router.get("/sky/outlook")
+async def sky_outlook(request: Request, lat: float = Query(..., ge=-89, le=89), lon: float = Query(..., ge=-180, le=180),
+                      user: CurrentUser = Depends(require_user)):
+    """Tonight at a place: the odds of a colorful sunset, a stretch of clear dark sky, the aurora."""
+    try:
+        return await svc(request).skies.tonight(lat, lon)
+    except (NotAvailable, FetchError) as exc:
+        raise _upstream_error(exc)
+
+
+@router.get("/sky/satellites")
+async def sky_satellites(request: Request, user: CurrentUser = Depends(require_user)):
+    """The orbits of the space station and the brightest satellites; the browser works out the rest."""
+    return await svc(request).orbits.get()
+
+
 @router.get("/sky/terrain")
 async def sky_terrain(request: Request, lat: float = Query(..., ge=-89, le=89), lon: float = Query(..., ge=-180, le=180),
                       size: int = Query(TERRAIN.SIZES[-1]), user: CurrentUser = Depends(require_user)):
@@ -368,6 +453,19 @@ async def sky_terrain(request: Request, lat: float = Query(..., ge=-89, le=89), 
         raise HTTPException(400, "Unsupported terrain size")
     try:
         blob = await svc(request).terrain.patch(lat, lon, size)
+    except (NotAvailable, FetchError) as exc:
+        raise _upstream_error(exc)
+    resp = _sky_response(blob, 30 * 86400)
+    resp.headers["Cache-Control"] += ", immutable"
+    return resp
+
+
+@router.get("/sky/cover")
+async def sky_cover(request: Request, lat: float = Query(..., ge=-89, le=89), lon: float = Query(..., ge=-180, le=180),
+                    user: CurrentUser = Depends(require_user)):
+    """What the land around a point is covered with: water, trees, bare ground, buildings (see data/landcover.py)."""
+    try:
+        blob = await svc(request).cover.patch(lat, lon)
     except (NotAvailable, FetchError) as exc:
         raise _upstream_error(exc)
     resp = _sky_response(blob, 30 * 86400)
@@ -457,7 +555,7 @@ def delete_point(pid: Id, user: CurrentUser = Depends(require_user)):
 
 # --------------------------------------------------------------------------- notification rules
 
-RULE_KINDS = ("nws", "threshold", "precip_soon", "run")
+RULE_KINDS = ("nws", "threshold", "precip_soon", "run", "good_skies")
 
 
 class RuleIn(BaseModel):
@@ -476,7 +574,7 @@ def _validate_rule(body: RuleIn, user: CurrentUser) -> dict:
             raise HTTPException(400, "Rule too large")
     except (ValueError, TypeError):
         raise HTTPException(400, "Bad rule parameters")
-    if body.kind in ("nws", "threshold", "precip_soon"):
+    if body.kind in ("nws", "threshold", "precip_soon", "good_skies"):
         if not body.pointId or not get_db().one("SELECT 1 x FROM points WHERE id=? AND user_id=?", (body.pointId, user.id)):
             raise HTTPException(400, "Pick one of your saved points")
     try:
@@ -532,6 +630,87 @@ def notifications(user: CurrentUser = Depends(require_user), limit: int = Query(
 @router.post("/notifications/read")
 def notifications_read(user: CurrentUser = Depends(require_user)):
     get_db().execute("UPDATE notifications SET read=1 WHERE user_id=?", (user.id,))
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- reminders
+
+class ReminderIn(BaseModel):
+    at: int = Field(ge=0, le=2**40)
+    title: str = Field(min_length=1, max_length=120)
+    body: str = Field(default="", max_length=300)
+    url: str | None = Field(default=None, max_length=300)
+    key: str = Field(min_length=1, max_length=60)
+
+
+@router.get("/reminders")
+def list_reminders(user: CurrentUser = Depends(require_user)):
+    rows = get_db().all("SELECT id, at, title, body, url, key FROM reminders WHERE user_id=? ORDER BY at", (user.id,))
+    return rows
+
+
+@router.post("/reminders")
+def add_reminder(body: ReminderIn, user: CurrentUser = Depends(require_user)):
+    """One message at one time ("the space station in ten minutes"); the same key again replaces it."""
+    now = int(time.time())
+    if not now - 60 < body.at < now + 20 * 86400:
+        raise HTTPException(400, "That time has passed, or is too far off.")
+    if body.url is not None and not re.fullmatch(r"/(#[\w=&.,:%+-]*)?", body.url):      # (within the app, and nowhere else)
+        raise HTTPException(400, "Bad link")
+    db = get_db()
+    if db.one("SELECT COUNT(*) n FROM reminders WHERE user_id=?", (user.id,))["n"] >= 50:
+        raise HTTPException(400, "You can have up to 50 reminders.")
+    db.execute("INSERT INTO reminders(user_id, key, at, title, body, url, created_at) VALUES(?,?,?,?,?,?,?) "
+               "ON CONFLICT(user_id, key) DO UPDATE SET at=excluded.at, title=excluded.title, body=excluded.body, url=excluded.url",
+               (user.id, body.key, body.at, body.title, body.body, body.url, now))
+    return {"ok": True}
+
+
+@router.delete("/reminders/{rid}")
+def delete_reminder(rid: Id, user: CurrentUser = Depends(require_user)):
+    get_db().execute("DELETE FROM reminders WHERE id=? AND user_id=?", (rid, user.id))
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- postcards
+
+postcard_limiter = RateLimiter(40, 3600)
+CardId = Annotated[str, Path(pattern=r"^[0-9a-f]{24}$")]
+
+
+@router.get("/postcards")
+def list_postcards(request: Request, user: CurrentUser = Depends(require_user)):
+    return svc(request).postcards.all(user.id)
+
+
+@router.post("/postcards")
+async def add_postcard(request: Request, user: CurrentUser = Depends(require_user)):
+    """A line of JSON (what is written on it), then the picture."""
+    if not postcard_limiter.hit(f"u{user.id}"):
+        raise HTTPException(429, "That's a lot of postcards. Try again in a while.", {"Retry-After": str(postcard_limiter.retry_after(f"u{user.id}"))})
+    raw = await request.body()
+    cut = raw.find(b"\n", 0, 8192)
+    try:
+        if cut < 0:
+            raise ValueError("Not a postcard")
+        info = json.loads(raw[:cut])
+        return await asyncio.get_running_loop().run_in_executor(None, svc(request).postcards.add, user.id, info, raw[cut + 1:])
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(400, str(exc) if isinstance(exc, ValueError) and len(str(exc)) < 60 else "Unreadable postcard")
+
+
+@router.get("/postcards/{cid}")
+def postcard_picture(cid: CardId, request: Request, small: bool = False, user: CurrentUser = Depends(require_user)):
+    f = svc(request).postcards.picture(user.id, cid, small)
+    if f is None:
+        raise HTTPException(404, "No such postcard")
+    return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=2592000, immutable", "Vary": "Cookie"})
+
+
+@router.delete("/postcards/{cid}")
+def delete_postcard(cid: CardId, request: Request, user: CurrentUser = Depends(require_user)):
+    if not svc(request).postcards.remove(user.id, cid):
+        raise HTTPException(404, "No such postcard")
     return {"ok": True}
 
 
@@ -688,6 +867,8 @@ def admin_user_delete(uid: Id, request: Request, admin: CurrentUser = Depends(re
     if uid == admin.id:
         raise HTTPException(400, "You can't delete yourself.")
     get_db().execute("DELETE FROM users WHERE id=?", (uid,))
+    svc(request).trips.forget(uid)
+    svc(request).postcards.forget(uid)
     get_db().audit("admin_user_delete", user_id=admin.id, ip=request.state.client_ip, detail=str(uid))
     return {"ok": True}
 
@@ -751,6 +932,8 @@ def admin_system(request: Request, admin: CurrentUser = Depends(require_admin)):
         "disk": {"total": usage.total, "free": usage.free} if usage else None,
         "stats": s.frames.stats,
         "sky": s.sky.stats,
+        "planet": {**s.planet.stats, **s.trips.stats, "enabled": s.planet.enabled},
+        "cover": s.cover.stats,
         "terrain": {**s.terrain.stats, "enabled": s.terrain.enabled, "bytes": s.terrain.usage(), "cap": s.terrain.cap},
         "openMeteoCalls": s.om.calls,
         "openMeteoUrl": s.om.base,
@@ -771,6 +954,8 @@ async def admin_cache_clear(request: Request, admin: CurrentUser = Depends(requi
     s.sky._blocks.clear()
     s.sky._out.clear()
     s.terrain._out.clear()
+    s.cover.clear()
+    s.planet.clear()
 
     def wipe() -> None:
         for sub in ("frames", "radar", "sat"):

@@ -98,6 +98,8 @@ class OpenMeteo:
                     raise RateLimited("Open-Meteo rate limit reached. Try again later, or point Mammatus at a self-hosted Open-Meteo.", 429) from exc
                 raise
             self.calls += 1
+            if isinstance(data, list) and "," in str(params.get("latitude", "")):      # (several places at once)
+                data = {"places": data}
             if not isinstance(data, dict):
                 raise FetchError("unexpected response from Open-Meteo", 502)
             if data.get("error"):
@@ -114,7 +116,8 @@ class OpenMeteo:
                         days: int = 16) -> dict:
         params = {
             "latitude": f"{lat:.4f}", "longitude": f"{lon:.4f}", "hourly": ",".join(METEOGRAM_VARS),
-            "models": ",".join(models), "timeformat": "unixtime", "timezone": "GMT",
+            # (unix times are the same in any zone: "auto" only makes the answer name the place's own)
+            "models": ",".join(models), "timeformat": "unixtime", "timezone": "auto",
             "forecast_days": str(days), "past_hours": "6", "wind_speed_unit": "ms",
         }
         if elevation is not None:
@@ -169,6 +172,21 @@ class OpenMeteo:
             "surface": {v: col(v) for v in SKY_SURFACE_VARS},
         }
 
+    async def cloud_layers(self, spots: list[tuple[float, float]]) -> tuple[list[dict], str | None]:
+        """Cloud at three heights and rain, hour by hour for two days, at several places at once (see data/goodsky.py)."""
+        from .goodsky import layers_of
+
+        params = {
+            "latitude": ",".join(f"{a:.2f}" for a, _ in spots), "longitude": ",".join(f"{b:.2f}" for _, b in spots),
+            "hourly": "cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation",
+            "forecast_days": "3", "timeformat": "unixtime", "timezone": "auto",
+        }
+        data = await self._get("/v1/forecast", params, ttl=1200)
+        rows, tz = layers_of(data.get("places", data))
+        if len(rows) != len(spots) or not rows[0]["time"]:
+            raise FetchError("unexpected response from Open-Meteo", 502)
+        return rows, tz
+
     async def minutely(self, lat: float, lon: float) -> dict:
         params = {
             "latitude": f"{lat:.4f}", "longitude": f"{lon:.4f}", "minutely_15": "precipitation,snowfall,weather_code",
@@ -200,7 +218,7 @@ class OpenMeteo:
             out.append({
                 "name": text(r.get("name")) or f"{lat:.2f}, {lon:.2f}", "admin1": text(r.get("admin1")),
                 "country": text(r.get("country_code")), "lat": lat, "lon": lon, "elevation": _num(r.get("elevation")),
-                "population": _num(r.get("population")),
+                "population": _num(r.get("population")), "tz": text(r.get("timezone")),
             })
         return out
 
@@ -224,7 +242,9 @@ def normalize_multi(data: dict, models: list[str], variables: list[str]) -> dict
         if any(any(x is not None for x in arr) for arr in series.values()):
             out_models[m] = series
     times = h.get("time")
+    tz = data.get("timezone")
     return {
+        "tz": tz if isinstance(tz, str) and len(tz) < 64 else None,
         "lat": _num(data.get("latitude")), "lon": _num(data.get("longitude")), "elevation": _num(data.get("elevation")),
         "time": [t if _is_num(t) else None for t in times] if isinstance(times, list) else [], "models": out_models,
     }

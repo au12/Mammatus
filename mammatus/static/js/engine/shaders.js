@@ -282,7 +282,7 @@ vec3 toLinear(vec3 c) { return c * c; }
 uniform highp usampler2D u_ptab;
 uniform mediump sampler2DArray u_atlas;
 uniform vec4 u_tcen;   // view centre in level-20 tile units: integer x, y; fraction x, y (FLAT only)
-uniform vec4 u_tile;   // device px per texel, finest level, flat-light amount, -
+uniform vec4 u_tile;   // device px per texel, finest level, flat-light amount, city lights gone (from close up they are a blur)
 vec4 tileColor(vec2 d) {
   // d: mercator offset (0..1 per world) from u_tcen; continuous across the screen
   float g = max(length(dFdx(d)), length(dFdy(d)));
@@ -395,6 +395,7 @@ void main() {
     vec4 tc = tileColor(dm);
     day = mix(day, toLinear(tc.rgb), tc.a * smoothstep(1.4844, 1.455, abs(lat)));
   }
+  lights *= 1.0 - u_tile.w;
   // zoomed in, imagery reads like a map: even daylight, no terminator or night side
   mu = mix(mu, 1.0, u_tile.z);
   dayAmt = mix(dayAmt, 1.0, u_tile.z);
