@@ -282,10 +282,11 @@ static void refine(Les *a, Les *b) {
     }
   }
 }
+static int only_s = 0;
 static void save(Les *m, const char *name) {
   char fn[256]; long nn = (long)m->nx * m->ny; float *o = al(nn);
   const char *nm[] = {"s", "ql", "w"};
-  for (int f = 0; f < 3; f++) {
+  for (int f = 0; f < (only_s ? 1 : 3); f++) {
     snprintf(fn, 256, "%s_%s_%d_%d.f32", name, nm[f], m->nx, m->nz); FILE *fp = fopen(fn, "wb");
     for (int k = 0; k < m->nz; k++) {
       for (int j = 0; j < m->ny; j++) for (int i = 0; i < m->nx; i++) { long c = ID(k, j, i);
@@ -321,6 +322,7 @@ int main(int argc, char **argv) {
   }
   Les *a = make(128, 48, L, Lz); start(a); run(a, 3900, 10, "c", 0); save(a, "c");
   Les *b = make(256, 96, L, Lz); refine(a, b); drop(a); run(b, 1500, 6, "m", 500);
+  if (getenv("LIVE")) { only_s = 1; run(b, atof(getenv("LIVE")), 6, "live", 30); return 0; }
   if (argc > 1) { Les *c = make(512, 160, L, Lz); refine(b, c); drop(b); run(c, 600, 4, "f", 200); }
   return 0;
 }

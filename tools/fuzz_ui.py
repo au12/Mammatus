@@ -73,7 +73,7 @@ INVARIANTS = r"""
       if (e.getAnimations().length) moving = true;   // mid fade-in or fade-out
     }
     if (moving) continue;
-    if (op < 0.05 || hidden) out.push(`invisible element ${el.tagName}.${el.className} intercepts (${x|0},${y|0})`);
+    if (op < 0.05 || hidden) out.push(`invisible element ${el.tagName}.${el.className.baseVal ?? el.className} in ${el.closest("[class]:not(svg *):not(svg)")?.className} intercepts (${x|0},${y|0})`);
   }
   return out;
 }
@@ -83,12 +83,14 @@ ALIVE = r"""
 async () => {
   const r = window.mammatus.renderer, sky = window.mammatus.sky;
   if (sky && sky.isOpen && !sky.leaving) {
+    if (sky.covered()) return true;              // (a page or a dialog lies over it: it rests)
     // the map is paused under the Sky view: that view must be the one drawing
-    const d0 = sky.lastDraw || 0;
+    const d0 = sky.lastDraw || 0, g0 = r.frames;
     sky.dirty = true; sky.kick();
-    for (let i = 0; i < 80; i++) { await new Promise((res) => setTimeout(res, 100)); if ((sky.lastDraw || 0) > d0 || !sky.isOpen) return true; }
+    for (let i = 0; i < 80; i++) { await new Promise((res) => setTimeout(res, 100)); if ((sky.lastDraw || 0) > d0 || !sky.isOpen || (sky.trip?.on && r.frames > g0)) return true; }   // (on a trip the globe draws)
     return document.hidden;
   }
+  if (r.covered) return true;                    // (a page lies over the map: it rests)
   const f0 = r.frames;
   r.requestRender();
   for (let i = 0; i < 60; i++) { await new Promise((res) => setTimeout(res, 100)); if (r.frames > f0) return true; }

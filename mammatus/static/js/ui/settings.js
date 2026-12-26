@@ -75,7 +75,7 @@ function list(app, pane, show, close) {
     group("You", row("star", "Your places", n ? `${app.points.slice(0, 3).map((p) => p.name).join(", ")}${n > 3 ? ` and ${n - 3} more` : ""}` : "None yet", () => { close(); app.drawer.open("places"); }), alerts, acc),
     group("How things look", row("ruler", "Units", unitWords(), "units"),
       row("map", "Map", BASE[app.basemapId()] || "Satellite pictures", "map"), row("layers", "Forecast source", app.sourceWords(), () => { close(); app.go("map"); app.picker.toggle(true, "source"); })),
-    group("This device", flip("battery", "Battery saver", (on) => (on ? "On: calmer pictures, gentler on the battery" : "Off: full detail"), !!(app.prefs.lowPower ?? low), (on) => { app.savePref("lowPower", on); toast("This starts after a reload", { action: { label: "Reload", fn: () => setTimeout(() => location.reload(), 1300) }, ms: 9000 }); }), pwa.canInstall() && !pwa.isStandalone() ? row("download", "Install Mammatus", "Full screen, faster start, notifications", () => pwa.install()) : null));
+    group("This device", flip("battery", "Battery saver", (on) => (on ? "On: calmer pictures, gentler on the battery" : "Off: full detail"), app.saver(), (on) => { app.saver(on); toast("This starts after a reload", { action: { label: "Reload", fn: () => setTimeout(() => location.reload(), 1300) }, ms: 9000 }); }), pwa.canInstall() && !pwa.isStandalone() ? row("download", "Install Mammatus", "Full screen, faster start, notifications", () => pwa.install()) : null));
   let people, server;
   if (me.role === "admin") {
     people = row("users", "People", "Checking…", "people"); server = row("server", "Server", "Checking…", "server");

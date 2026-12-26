@@ -121,6 +121,8 @@ export const Cam = {
       this.view.fov = this.p?.fov ?? 74; this.view.heading = heading ?? this.defaultHeading(); this.view.look = this.alt > 0.05 ? -5 : this.lookFor(this.view.fov, this.view.heading);
       this.headingSet = heading != null || !!this.cur;
       this.syncMode?.();
+      this._quiet = performance.now();       // (view.js frame: onLanded as soon as there is something to see)
+      this.kick();
       return;
     }
     this.arrival = { t: 0, wait: 0, heading, alt, high, gaze: true };

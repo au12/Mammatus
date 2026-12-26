@@ -137,7 +137,9 @@ export const Trip = {
     this.app.skies.stock(2).forEach((q, i) => q.then((t) => { if (this.isOpen && !this.trip?.on) this.fetchAhead(t, i === 0); }, () => {}));
     // (what was dealt goes stale: dealt again while the Sky stays open)
     clearTimeout(this._stockT);
-    this._stockT = setTimeout(() => this.stockTrips(), 6 * 60000);
+    // (only while somebody is there who might want one)
+    const later = () => { this._stockT = setTimeout(() => { if (performance.now() - this.lastInteract < 120000 && !document.hidden && !document.body.classList.contains("sky-bare")) this.stockTrips(); else later(); }, 6 * 60000); };
+    later();
   },
   fetchAhead(p, all = true) {
     if (p._had) return;
@@ -379,6 +381,7 @@ export const Trip = {
     clearTimeout(this._foldT);
     this.placeEl.classList.toggle("told", fresh && !!kids.length);
     if (fresh && kids.length) this._foldT = setTimeout(() => this.placeEl?.classList.remove("told"), 9000);
+    this.placeEl.classList.toggle("away", !!b?.p);        // (the way back stays)
   },
   // the cloud somebody asked for: faced, ringed and named
   showFound() {

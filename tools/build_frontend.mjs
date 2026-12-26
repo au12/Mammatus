@@ -55,7 +55,7 @@ html = html.replace('href="/css/app.css"', `href="${rel(cssFile)}"`)
 fs.writeFileSync(path.join(out, "index.html"), html);
 
 // 4. service worker with the precache list
-const assets = fs.readdirSync(path.join(out, "assets")).filter((f) => !f.startsWith("chunk-")).map((f) => `/assets/${f}`);
+const assets = fs.readdirSync(path.join(out, "assets")).map((f) => `/assets/${f}`);
 const precache = ["/", ...assets, "/manifest.webmanifest", "/icons/icon-192.png?v=3", "/icons/badge-96.png?v=3", "/data/boundaries.bin", "/data/stars.bin", "/data/cities.json"];
 let sw = fs.readFileSync(path.join(src, "sw.js"), "utf8");
 sw = sw.replace('const VERSION = "dev";', `const VERSION = ${JSON.stringify(version)};`)

@@ -203,7 +203,7 @@ export class Storm {
     // synthetic flashes from the model's storm cells (when no real strikes are coming in)
     if (!this.real.length && this.cells.length && dt > 0) {
       for (const c of this.cells) {
-        if (Math.random() < c.w * 9 / 60 * Math.min(dt, 0.25)) this._spawn(c, now, terrainAt);
+        if (Math.random() < c.w * 9 / 60 * Math.min(dt, 0.25)) this._spawn(this.off ? { ...c, x: c.x + this.off[0], y: c.y + this.off[1] } : c, now, terrainAt);
       }
     }
     while (this.real.length) {

@@ -613,6 +613,8 @@ def test_frames_survive_damaged_grib_and_indexes(monkeypatch, fresh_db, no_limit
             p = lines[k].split(":")
             op = rng.random()
             if op < 0.3:
+                if len(p) < 2 or not p[1].isdigit():
+                    continue                                    # (cut off by an earlier blow)
                 p[1] = str(max(0, int(p[1]) + rng.choice([-1, 1, -100, 100, 5000, -5000])))
                 lines[k] = ":".join(p)
             elif op < 0.5:

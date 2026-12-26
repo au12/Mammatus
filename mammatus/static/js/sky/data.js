@@ -305,12 +305,11 @@ function overhead(vol, aux) {
   return { open: open / n, deck: w > 1e-3 ? deck / w : 1 };
 }
 
-// How far (km east, north) the clouds of each height band moved between two frames of the same place: the
-// shift that best lines up the earlier frame's cloud cover with the later one's. This is what lets the view
-// carry clouds across the sky between model hours instead of fading one hour out and the next in. Bands
-// with nothing to follow (clear, or a featureless overcast) and pairs that don't match anywhere get zero,
-// as does anything that would have to move more than 36 km.
-const CELL = 3, REACH = 12;
+// How far (km east, north) the clouds of each height band moved between two frames of the same place. That is what the
+// wind there says (`guess`), unless the cover itself lines up better a little to one side of it; or, for cloud that forms
+// over a ridge and stays there, not at all. (Matched freely, two hours of broken cloud line up almost anywhere: a third
+// of real skies found no match, and the rest were blown some 4 m/s off the wind.)
+const CELL = 3, BESIDE = 3.2;
 function coverMap(f, z0, z1) {
   const m = new Float32Array(N * N);
   const k0 = Math.max(0, Math.floor(z0 / DZ)), k1 = Math.min(NZ - 1, Math.ceil(z1 / DZ));
@@ -327,10 +326,10 @@ function coverMap(f, z0, z1) {
 }
 export function flow(fa, fb, bands, guess = []) {
   return bands.map(([z0, z1], bi) => {
-    const A = coverMap(fa, z0, z1), B = coverMap(fb, z0, z1);
-    if (A.v < 40 || B.v < 40) return [0, 0];             // (cover is in bytes: under about 2.5 % variation)
-    const g = guess[bi] || [0, 0];
+    const A = coverMap(fa, z0, z1), B = coverMap(fb, z0, z1), g = guess[bi] || [0, 0];
+    if (A.v < 40 || B.v < 40) return [...g];             // (cover is in bytes: under about 2.5 % variation there is nothing to match)
     const score = (sx, sy) => {
+      if (Math.abs(sx) > N * 0.75 || Math.abs(sy) > N * 0.75) return -1;
       let ab = 0, aa = 0, bb = 0;
       const x0 = Math.max(0, -sx), x1 = Math.min(N, N - sx), y0 = Math.max(0, -sy), y1 = Math.min(N, N - sy);
       for (let y = y0; y < y1; y++) {
@@ -339,23 +338,18 @@ export function flow(fa, fb, bands, guess = []) {
       }
       return aa > 0 && bb > 0 ? ab / Math.sqrt(aa * bb) : 0;
     };
-    // a coarse pass over every other cell, then the cells around the best of those
-    let best = -2, bx = 0, by = 0;
-    const consider = (sx, sy) => {
-      // (ties go to the wind's own guess, and to staying put)
-      const sc = score(sx, sy) - 0.004 * Math.hypot(sx - g[0] / CELL, sy - g[1] / CELL);
-      if (sc > best) { best = sc; bx = sx; by = sy; }
-    };
-    for (let sy = -REACH; sy <= REACH; sy += 2) for (let sx = -REACH; sx <= REACH; sx += 2) consider(sx, sy);
-    const cx = bx, cy = by;
-    for (let sy = cy - 1; sy <= cy + 1; sy++) for (let sx = cx - 1; sx <= cx + 1; sx++) if (Math.abs(sx) <= REACH && Math.abs(sy) <= REACH) consider(sx, sy);
-    const here = score(bx, by), stay = score(0, 0);
-    if (here < 0.35 || here < stay + 0.04) return [0, 0];
+    const gx = Math.round(g[0] / CELL), gy = Math.round(g[1] / CELL), stay = score(0, 0), wind = score(gx, gy);
+    let best = -2, bx = gx, by = gy;
+    for (let y = gy - 3; y <= gy + 3; y++) for (let x = gx - 3; x <= gx + 3; x++) {
+      if (Math.hypot(x - gx, y - gy) > BESIDE) continue;
+      const q = score(x, y);
+      if (q > best) { best = q; bx = x; by = y; }
+    }
+    if (stay > 0.5 && stay > best + 0.1 && Math.hypot(gx, gy) > BESIDE) return [0, 0];
+    if (best < 0.35 || best < wind + 0.04) return [...g];
     // between cells: the top of a parabola through the scores either side
     const sub = (m, c, p) => { const d = m - 2 * c + p; return d < -1e-6 ? Math.max(-0.5, Math.min(0.5, 0.5 * (m - p) / d)) : 0; };
-    const fx = Math.abs(bx) < REACH ? sub(score(bx - 1, by), here, score(bx + 1, by)) : 0;
-    const fy = Math.abs(by) < REACH ? sub(score(bx, by - 1), here, score(bx, by + 1)) : 0;
-    return [(bx + fx) * CELL, (by + fy) * CELL];
+    return [(bx + sub(score(bx - 1, by), best, score(bx + 1, by))) * CELL, (by + sub(score(bx, by - 1), best, score(bx, by + 1))) * CELL];
   });
 }
 

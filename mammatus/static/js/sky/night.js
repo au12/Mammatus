@@ -55,7 +55,6 @@ export const Night = {
     }
     if (this.closer && this.stepCloser(dt)) busy = true;
     if (this.watching && this.stepWatch(dt)) busy = true;
-    if (this.passing?.length) this.dirty = true;
     return busy;
   },
   // what of the night the picture is drawn with (view.js env)
@@ -459,7 +458,7 @@ export const Night = {
     this.pillMore.textContent = c.stop ? "Farther" : "Closer";
   },
   // Pinch and wheel at night. In the telescope they work it; near one of the things worth it they are drawn toward it.
-  nightZoom(start, factor) {
+  nightZoom(start, factor, at = null) {
     const c = this.closer;
     if (c) {
       const min = c.stops[c.stops.length - 1] * 0.7;
@@ -470,12 +469,13 @@ export const Night = {
     }
     const fov = start.fov / factor;
     if (fov > 12 || factor < 1 || (this._starry || 0) < 0.3) return false;
-    // within three degrees of the middle of the picture
-    const rd = this.lastCam?.fwd, date = this.dateShown, { lat, lon } = this.p;
+    // within three degrees of what is pointed at
+    const rd = this.lastCam && at ? this.rayAt(...at) : this.lastCam?.fwd, date = this.dateShown, { lat, lon } = this.p;
     if (!rd) return false;
     const m = A.moon(date, lat, lon), list = [["Moon", A.dirOf(m.az, m.el)], ...A.planets(date, lat, lon).filter((q) => TARGETS[q.name]).map((q) => [q.name, A.dirOf(q.az, q.el)]), ...SHOW.map((q) => { const s = A.horizontal(...q.at, date, lat, lon); return [q.name, A.dirOf(s.az, s.el)]; })];
     const hit = list.map(([n, d]) => [Math.acos(clamp(dot(d, rd), -1, 1)) / DEG, n]).sort((a, b) => a[0] - b[0])[0];
     if (!hit || hit[0] > Math.max(3, fov * 0.35)) return false;
+    this.zoomAim = null;
     this.lookCloser(hit[1]);
     this.closer.held = true; this.closer.fov = Math.max(fov, this.closer.stops[0]); this.closer.t = 0.4;
     return true;

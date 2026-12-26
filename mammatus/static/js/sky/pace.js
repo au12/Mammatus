@@ -10,8 +10,11 @@ export const LEVELS = [
 const median = (a) => { const b = [...a].sort((x, y) => x - y); return b[b.length >> 1]; };
 
 export class Pace {
-  constructor(level) {
-    this.level = Math.max(0, Math.min(LEVELS.length - 1, Math.round(level)));
+  // `cap`: as far as it may go where the browser doesn't say how long the graphics took (Firefox, Safari, every phone).
+  // Going by dropped frames alone, it would climb until the graphics have no rest left: warm hands and a short evening.
+  constructor(level, cap = LEVELS.length - 1) {
+    this.level = Math.max(0, Math.min(cap, LEVELS.length - 1, Math.round(level)));
+    this.cap = cap;
     this.top = LEVELS.length - 1;    // the finest level still thought possible
     this.gaps = [];                  // ms between the last frames, while they came one after another
     this.gpu = [];                   // ms the graphics took over them, where the browser says
@@ -21,17 +24,21 @@ export class Pace {
 
   // One frame, at `now` (ms); `flowing`: the picture is moving, so frames ought to come at the screen's own rate.
   // `gpu`: how long the graphics took over a recent one (ms), if known. Returns the level to change to, or null.
-  frame(now, flowing, gpu = null) {
+  // `beat`: the shortest time this screen has shown between two frames (ms). An iPhone saving power has 33, whatever is drawn.
+  frame(now, flowing, gpu = null, beat = 16.7) {
     const gap = now - this.last;
     this.last = now;
+    if (!flowing || gap > 250) { if (gap > 250) this.gaps.length = 0; this.gpu.length = 0; return null; }
     if (gpu != null) this.gpu.push(gpu);
-    if (!flowing || gap > 250) { if (gap > 250) this.gaps.length = 0; return null; }
     this.gaps.push(gap);
     if (this.gaps.length < 24) return null;
     const every = median(this.gaps), work = this.gpu.length > 3 ? median(this.gpu) : null, since = now - this.changed;
     this.gaps.length = 0; this.gpu.length = 0;
     // (a screen that shows 120 a second is not asked for more than 60)
-    const slow = work != null ? work > 15.5 && every > 17.5 : every > 21, awful = every > 40 || (work != null && work > 34);
+    // (two thirds of the time there is for a frame at most: what is left keeps it even, and cool)
+    const slow = work != null ? work > 11.5 : every > Math.max(21, beat * 1.3), awful = every > Math.max(40, beat * 2.4) || (work != null && work > 30);
+    // (thirty a second, evenly: an iPhone saving power shows no more, whatever is drawn. The view finds out, once a minute at most)
+    if (slow && work == null && every > 28 && every < 38 && this.ask && now - (this.asked ?? -1e9) > 60000) { this.asked = now; this.ask(); return null; }
     if (slow && since > 900) {
       this.good = 0;
       if (!this.level) return null;
@@ -39,7 +46,7 @@ export class Pace {
       if (since < 15000 && this.rose) this.top = this.level - 1;
       return this._to(this.level - (awful ? 2 : 1), now, false);
     }
-    const easy = work != null ? work < 8 : every < 18.5;
+    const easy = work != null ? work < 6 : every < 18.5 && this.level < this.cap;
     this.good = easy ? this.good + 1 : 0;
     if (this.good >= (work != null ? 3 : 6) && since > (work != null ? 2500 : 7000) && this.level < this.top) return this._to(this.level + 1, now, true);
     return null;
@@ -54,7 +61,7 @@ export class Pace {
   }
 }
 
-const KEY = "mammatus-sky-pace";
+const KEY = "mammatus-sky-pace-2";       // (2: what 2.0.0 found out about iPhones saving power was wrong)
 export function kept(start) {
   try { const k = JSON.parse(localStorage.getItem(KEY)); if (k && Date.now() - k.at < 14 * 86400000 && Number.isFinite(k.v)) return k.v; } catch { /* no storage, or nothing in it */ }
   return start;

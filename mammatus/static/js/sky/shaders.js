@@ -92,6 +92,8 @@ float blue(vec2 frag, float k) {
   float b = texelFetch(u_blue, ivec2(mod(frag + k * vec2(17.0, 43.0), 64.0)), 0).r;
   return fract(b + (u_frame + k * 7.0) * 0.61803399);
 }
+// the same, standing still
+float still(vec2 frag) { return texelFetch(u_blue, ivec2(mod(frag, 64.0)), 0).r; }
 // For the cloud image's own samples: blue noise over its full-size pixels, carried along the golden-ratio
 // sequence by each pixel's own sample count (a pixel gets a sample once a cycle). However many samples a pixel
 // keeps, they are as evenly spread over its steps as samples can be. (Stepped once a frame instead, each pixel
@@ -330,13 +332,15 @@ uniform highp sampler3D u_noise;
 uniform float u_n;             // voxels per side
 uniform float u_z;             // height of this slice, km
 uniform float u_mix;           // 0 = the earlier hour, 1 = the later
+uniform vec2 u_blown;          // how far this height's clouds have drifted
 uniform vec4 u_adv;            // xy: how far the earlier hour's clouds have come with the wind, zw: how far the later's still have to go (km)
 layout(location = 0) out vec4 o1;
 layout(location = 1) out vec4 o2;
 float sat(float x) { return clamp(x, 0.0, 1.0); }
 float wcDecode(float c) { return c > 0.002 ? exp2(((c * 255.0 - 1.0) * (4.5 / 253.0) - 4.0) * 3.3219281) : 0.0; }
 float wcEncode(float v) { return v >= 1e-4 ? (1.0 + 253.0 * clamp((log2(v) * 0.30103 + 4.0) / 4.5, 0.0, 1.0)) / 255.0 : 0.0; }
-vec3 uvwOf(vec3 p) { return vec3(p.xy / BOX + 0.5, p.z / ZTOP); }
+// (past the box its weather goes on mirrored, as everywhere)
+vec3 uvwOf(vec3 p) { return vec3(1.0 - abs(mod(p.xy / BOX + 0.5, 2.0) - 1.0), p.z / ZTOP); }
 
 // What kind of cloud is here: x how cumuliform, y the share of its water that is ice. A deep cloud changes
 // kind with height (a storm's boiling tower, its glaciating crown, the anvil), and the model says where: at
@@ -364,12 +368,13 @@ void main() {
   vec2 xy = (gl_FragCoord.xy / u_n - 0.5) * BOX;
   vec3 p = vec3(xy, u_z);
   // A large-scale warp of where the weather is read: it hides the model's 3 km grid in organic shapes
-  // (sub-grid, so heights and amounts stay where the model put them). It stays put: the weather is where
-  // the model says, and the clouds drift through it, forming on one side and dissolving on the other.
-  vec3 c1 = vec3(xy / 25.6, p.z / 12.8), c2 = vec3(xy / 12.8, p.z / 6.4);
+  // (sub-grid, so heights and amounts stay where the model put them). It goes along with the clouds: fixed to
+  // the ground, it would push their edges about as they pass.
+  vec2 w = xy - u_blown;
+  vec3 c1 = vec3(w / 25.6, p.z / 12.8), c2 = vec3(w / 12.8, p.z / 6.4);
   vec4 n = textureLod(u_noise, c1 + vec3(0.37, 0.11, 0.73), 0.0);
   vec4 m = textureLod(u_noise, c2 + vec3(0.71, 0.53, 0.19), 0.0);
-  vec4 f = textureLod(u_noise, vec3(xy / 4.8, p.z / 4.8) + vec3(0.29, 0.83, 0.47), 1.0);
+  vec4 f = textureLod(u_noise, vec3(w / 4.8, p.z / 4.8) + vec3(0.29, 0.83, 0.47), 1.0);
   // (swells of 6, 3 and 1 km: about 1.5, 0.9 and 0.3 km of displacement)
   vec3 warp = vec3(n.g - 0.5, n.b - 0.5, (m.b - 0.5) * 0.12) * 5.0
             + vec3(m.g - 0.5, m.b - 0.5, (n.g - 0.5) * 0.10) * 2.8
@@ -392,7 +397,7 @@ void main() {
     wa /= ws; wb /= ws;
     // where the two hours disagree, cloud lingers a little past the half-way point and arrives a little
     // before it, so the sky never thins out in the middle of a change
-    cov = mix(auxA.r, auxB.r, mx) + 0.7 * mx * (1.0 - mx) * abs(auxA.r - auxB.r);
+    cov = mix(auxA.r, auxB.r, mx) + 0.3 * mx * (1.0 - mx) * abs(auxA.r - auxB.r);
     kind = kind * wa + kindAt(u_aux1, u_vol1, ub, auxB, volB, wob) * wb;
     base = auxA.b * wa + auxB.b * wb;
     top = auxA.a * wa + auxB.a * wb;
@@ -423,6 +428,7 @@ precision highp sampler3D;
 uniform highp sampler3D u_src;     // the weather volume (level 0) or the finer map (level 1)
 uniform sampler2D u_anvil;
 uniform float u_mammatus;
+uniform vec2 u_anvilAt;
 uniform int u_level;
 uniform int u_layer;               // the layer of the map being drawn
 uniform vec3 u_size;               // the map's size, texels
@@ -437,7 +443,7 @@ void main() {
   }
   if (u_level == 0 && u_mammatus > 0.01) {
     // (pouches hang in the clear air under an anvil, where the volumes hold nothing)
-    vec2 uv = gl_FragCoord.xy / u_size.xy, e = 0.5 / u_size.xy;
+    vec2 uv = gl_FragCoord.xy / u_size.xy - u_anvilAt / 120.0, e = 0.5 / u_size.xy;
     vec2 an = texture(u_anvil, uv).rg;
     float g = max(max(an.g, texture(u_anvil, uv + e).g), max(texture(u_anvil, uv - e).g, max(texture(u_anvil, uv + vec2(e.x, -e.y)).g, texture(u_anvil, uv + vec2(-e.x, e.y)).g)));
     float zlo = float(u_layer) * ZTOP / u_size.z, zhi = zlo + ZTOP / u_size.z;
@@ -833,8 +839,6 @@ uniform sampler2D u_bgDepth;   // ... and how far off it is
 uniform sampler2D u_cloud;
 uniform sampler2D u_cloudEx;
 uniform sampler2D u_shadow;
-uniform sampler2D u_shadowB;   // (a still view's shadows dissolve from one map into the next)
-uniform float u_shMix;
 uniform float u_shadowSpan;
 uniform vec3 u_sunDir;
 uniform vec3 u_sunCol;
@@ -1014,7 +1018,7 @@ void main() {
         float in_ = (1.0 - smoothstep(0.8, 1.0, max(e.x, e.y))) * (1.0 - smoothstep(7.0, 20.0, t));
         float lit1 = 0.0;
         if (in_ < 1.0) { vec3 lw; vec4 lv = lightVol(vec3(g, 0.1), lw); lit1 = mix(exp(-mix(lw.x, lv.x, u_sunAbove)), 0.6, smoothstep(12.0, 32.0, t)); }
-        if (in_ > 0.0) lit1 = mix(lit1, mix(exp(-texture(u_shadow, suv).r), exp(-texture(u_shadowB, suv).r), u_shMix), in_);
+        if (in_ > 0.0) lit1 = mix(lit1, exp(-texture(u_shadow, suv).r), in_);
         acc += lit1 * dens; wsum += dens;
       }
       float lit = wsum > 0.0 ? acc / wsum : 0.6;
@@ -1109,7 +1113,7 @@ void main() {
   col = mix(col, col * col * (3.0 - 2.0 * col), 0.10 * min(u_grade, 1.0));
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
   // dither (triangular, one 8-bit step, blue noise): no banding in the long smooth gradients
-  float n1 = blue(gl_FragCoord.xy, 4.0), n2 = blue(gl_FragCoord.xy + 31.0, 5.0);
+  float n1 = still(gl_FragCoord.xy), n2 = still(gl_FragCoord.xy + 31.0);
   col += (n1 + n2 - 1.0) / 255.0;
   o = vec4(col, 1.0);
 }`;

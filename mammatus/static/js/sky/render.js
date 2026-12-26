@@ -140,8 +140,9 @@ export class SkyRenderer {
     if (ground) { this.ground.shaders = ground; this.ground.canopySig = null; if (this.ground.pics) { this.gl.deleteTexture(this.ground.pics); this.ground.pics = null; } }
     this.progs = {};
     this.bakeSig = this.skySig = this.moonSig = this.mieSig = this.ambSig = null;
+    this.clouds.rest.end();
     this.clouds.lightDrift = null; this.clouds.lightSig0 = null; this.clouds.front = null; this.clouds.job = null; this.clouds.sweeping = null;
-    this.shadowAt = 0;
+    this.sh.b = null;
     this.reset = true;
   }
 
@@ -178,9 +179,9 @@ export class SkyRenderer {
     this.amb = this._target(2, 1, [gl.RGBA16F], "nearest");
     this.tex.milky = this._tex2D(1, 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
     this.milkyW = 1;
-    // (two: each new one fades in over the last)
-    this.shadows = [0, 1].map(() => this._target(this.shadowSize, this.shadowSize, [gl.R16F]));
-    this.shA = this.shB = 0; this.shMix = 0;       // the one or two in use, and how far the change has come
+    // (two moments either side of now, and what shows between them: _shade)
+    this.shadows = [0, 1, 2].map(() => this._target(this.shadowSize, this.shadowSize, [gl.R16F]));
+    this.sh = { a: null, b: null, from: 0, till: 0, relief: null };
     // the weather
     const n = this.volN;
     const vol = (fmt) => {
@@ -211,7 +212,6 @@ export class SkyRenderer {
     this.bakeFB = gl.createFramebuffer();
     this.wZero = new Uint8Array(NZ).fill(1);      // slices of the weather that hold nothing
     this.bakeSig = null;
-    this.shadowAt = 0;
   }
 
   makeNoise() { this.clouds.make(); }
@@ -444,7 +444,7 @@ export class SkyRenderer {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     this.terrain = terrain;
     this.dem = { size: S, levels: terrain.levels, min: terrain.min, max: terrain.max, base: terrain.base, sea: terrain.sea };
-    this.shadowAt = 0;
+    if (this.sh) this.sh.b = null;
     this.reset = true;
   }
 
@@ -498,6 +498,7 @@ export class SkyRenderer {
     this.canvas.width = w; this.canvas.height = h;
     const gl = this.gl;
     this._free(this.bg);
+    this.landAt = this.skyAt = 0;
     this.bg = this._target(w, h, [gl.RGBA16F, this.f32 ? gl.R32F : gl.R16F]);
     if (this.distFB) gl.deleteFramebuffer(this.distFB);
     this.distFB = gl.createFramebuffer();
@@ -752,9 +753,10 @@ export class SkyRenderer {
     const gl = this.gl, w = s.weather, n = this.volN;
     const a = this.frames.get(w.a) || this.empty, b = this.frames.get(w.b) || a;
     const mix = b === a ? 0 : w.mix;
-    const sig = `${w.a}|${w.b}|${mix.toFixed(4)}|${(w.adv || []).map((d) => `${d[0].toFixed(2)},${d[1].toFixed(2)}`)}|${w.occKey || ""}`;
+    const sig = `${w.a}|${w.b}|${mix.toFixed(4)}|${w.adv ? [w.adv.a, w.adv.b].flat(2).map((x) => x.toFixed(2)) : ""}|${w.occKey || ""}`;
     if (sig === this.bakeSig) return false;
     this.bakeSig = sig;
+    this.blownAt = (w.drift || []).map((d) => [d.x, d.y]);
     this.stats.bakes++;
     const p = this._use(this._prog("bake", this.shaders.QUAD_VS, this.shaders.BAKE_FS));
     const u = p.uniforms;
@@ -783,9 +785,10 @@ export class SkyRenderer {
       }
       this.wZero[z] = 0;
       const zc = (z + 0.5) * DZ;
-      const d = w.adv?.[this._bandAt(zc, w.bands)] || ZERO2;
+      const i = this._bandAt(zc, w.bands), da = w.adv?.a[i] || ZERO2, db = w.adv?.b[i] || ZERO2;
       gl.uniform1f(u.u_z, zc);
-      gl.uniform4f(u.u_adv, d[0] * mix, d[1] * mix, d[0] * (1 - mix), d[1] * (1 - mix));
+      gl.uniform4f(u.u_adv, da[0], da[1], db[0], db[1]);
+      gl.uniform2f(u.u_blown, w.drift?.[i]?.x || 0, w.drift?.[i]?.y || 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
     this._occupancy(s, (mix > 0.5 ? b : a).anvil);
@@ -800,6 +803,7 @@ export class SkyRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.occFB);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
     gl.uniform1f(u.u_mammatus, s.weather.mammatus || 0);
+    gl.uniform2f(u.u_anvilAt, ...(s.weather.anvilAt || ZERO2));
     this._bind(p, "u_anvil", anvil);
     this._quad(p);
     this.occ.forEach((m, level) => {
@@ -829,16 +833,31 @@ export class SkyRenderer {
     if (!C.ready) C._makeStep(this.lowPower ? 5 : 9);
     const turned = !this.lastVP || s.cam.vp.some((x, i) => Math.abs(x - this.lastVP[i]) > 1e-6 * Math.max(1, Math.abs(x)));
     this.lastVP = s.cam.vp;
-    this.stillFor = turned || s.moving || s.dataChanged || !C.ready || C.reset ? 0 : this.stillFor + 1;
+    this.stillFor = turned || s.moving || s.dataChanged || !C.ready || C.reset || (s.aside || 0) > 0.998 || (!s.going && s.gliding) ? 0 : this.stillFor + 1;
+    if (!this.stillFor) this.stillAt = now;
+    // (left alone, the clouds are drawn as finished pictures carried along by the wind: rest.js; put aside altogether,
+    // for the telescope, they are not drawn at all)
+    const aside = (s.aside || 0) > 0.998 && C.ready, rest = this.stillFor > 1 && (C.rest.on || now - this.stillAt > 90);          // (a slow drag has frames that stand still, too)
+    this.apart = aside && !turned && !s.moving && !s.dataChanged;
+    if (rest && !C.rest.on) C.rest.begin(s, now); else if (!rest) C.rest.end();
     if (this.prof) this._mark("start");
     this._sky(s);
     this._mark("sky");
-    if (C.ready) this._air2(s, now, false);
-    this.ground.draw(s, this.distFB);
-    this._background(s);
-    this._starPoints(s, now);
+    if (rest) C.rest.step(s, now); else if (C.ready && !aside) this._air2(s, now, false);
+    if (C.ready) this._shade(s, now);
+    this._mark("ahead");
+    // Behind the clouds, with the eye still, nothing moves but the shadows and the stars, and those slowly: the land is drawn
+    // three or four times a second, the sky by day about once.
+    const e = s.env, lit = (s.flashes || []).some((f) => f.i > 0.001), stir = !(rest || this.apart) || lit || this._lit || s.growing;
+    this._lit = lit;
+    if (stir || now - (this.landAt || 0) >= (this.lowPower ? 330 : 220)) { this.landAt = now; this.ground.draw(s, this.distFB); }
+    if (stir || e.starVis > 0.004 || e.aurora || e.scope || e.sats?.length || now - (this.skyAt || 0) >= 700) {
+      this.skyAt = now;
+      this._background(s);
+      this._starPoints(s, now);
+    }
     this._mark("bg");
-    if (C.ready) C.draw(s, { moving: s.moving || turned, changing: !!s.dataChanged });
+    if (rest) { C.rest.show(s, now); this._mark("show"); } else if (aside) C.reset = true; else if (C.ready) C.draw(s, { moving: s.moving || turned, changing: !!s.dataChanged });
     this._composite(s);
     if (this.wantOpen && C.ready) this._readOpen(now);
     this._mark("composite");
@@ -878,31 +897,59 @@ export class SkyRenderer {
     return O.px[(j * O.w + i) * 4] / 255;
   }
 
-  // the weather, the light in it and the shadows under it; `all`: finished now, not a little each frame
+  // the weather and the light in it; `all`: finished now, not a little each frame
   _air2(s, now, all) {
     const w = s.weather, C = this.clouds;
     const baked = all || !this.lowPower || !w.morphing || this.frameNo % 2 === 0 || this.bakeSig == null ? this._weather(s) : false;
+    if (baked) this.bakedAt = now;
     this._mark("bake");
-    const lit = C.light(s, now, { baked, all });
+    C.light(s, now, { baked, all });
     this._mark("light");
-    if (this.shMix >= 1) { this.shA = this.shB; this.shMix = 0; }
-    if (this.shA !== this.shB) this.shMix = all ? 1 : Math.min(1, this.shMix + (now - (this._shT || now)) / 400);
-    this._shT = now;
-    const due = lit || this.shadowAt === 0 || now - this.shadowAt > (this.lowPower ? 1400 : 800) || s.ground?.relief !== this.shadowRelief;
-    if (all || (due && this.shA === this.shB)) {
-      const first = this.shadowAt === 0 || s.ground?.relief !== this.shadowRelief || s.dataChanged || all;
-      this.shadowAt = now || 1;
-      this.shadowRelief = s.ground?.relief;
-      const i = first ? this.shA : 1 - this.shA;
-      C.shade(s, this.shadows[i], this.shadowSpan);
-      this.shB = i; this.shMix = 0;
-      if (first) this.shA = i;
+  }
+  // for a finished picture: the weather goes on with the clock, but nobody sees it do so from one second to the next
+  weatherFor(s, now) {
+    if (this.bakeSig != null && now - (this.bakedAt || 0) < 12000) return false;
+    this.bakedAt = now;
+    // (the shapes its edges are drawn in go along with the clouds)
+    const d = s.weather.drift || [], was = this.blownAt;
+    if (!was || was.length !== d.length || d.some((x, i) => Math.hypot(x.x - was[i][0], x.y - was[i][1]) > 0.06)) this.bakeSig = null;
+    return this._weather(s);
+  }
+
+  // The shadows of the clouds on the land. A map of them is drawn every few seconds, of a moment that is still to come;
+  // what shows lies between the last two, each carried along with the clouds that cast it: they glide.
+  _shade(s, now, all = false) {
+    const S = this.sh, t = s.weather.at, relief = s.ground?.relief, busy = !!s.dataChanged;
+    const every = busy ? 260 : this.lowPower ? 6000 : 4000;
+    const anew = all || !S.b || relief !== S.relief;
+    if (anew || now >= S.till || (busy && !S.busy)) {
+      const lead = s.going && !busy && !anew ? every / 1000 : 0, map = this.shadows.find((m) => m !== S.b?.map && m !== this.shadow);
+      this.clouds.shade(lead ? s.ahead(lead) : s, map, this.shadowSpan);
+      const next = { map, at: t + lead, v: s.weather.under || [0, 0] };
+      S.a = anew || !S.b ? next : S.b; S.b = next;
+      S.from = now; S.till = now + (anew ? 1 : every); S.busy = busy; S.relief = relief;
+      if (S.a === S.b) S.till = now + (busy ? 1 : 400);
       this._mark("shadow");
     }
+    this.shadow ||= this.shadows[2];
+    // (the third is where the two are put together; the maps change places as they are drawn)
+    const out = this.shadows.find((m) => m !== S.a.map && m !== S.b.map), gl = this.gl;
+    const p = this._use(this._prog("c:shshow", this.shaders.QUAD_VS, this.clouds.shaders.SHSHOW_FS)), u = p.uniforms, k = 1 / this.shadowSpan, off = (m) => [m.v[0] * (t - m.at) * k, m.v[1] * (t - m.at) * k];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
+    gl.viewport(0, 0, out.w, out.h);
+    this._bind(p, "u_a", S.a.map.tex[0]);
+    this._bind(p, "u_b", S.b.map.tex[0]);
+    gl.uniform2f(u.u_size, out.w, out.h);
+    gl.uniform4f(u.u_off, ...off(S.a), ...off(S.b));
+    gl.uniform1f(u.u_mix, S.a === S.b ? 1 : Math.min(1, Math.max(0, (now - S.from) / Math.max(1, S.till - S.from))));
+    this._draw(p);
+    this.shadow = out;
   }
 
   // nothing left to refine (with the clouds held still): the picture can stand
-  get settled() { return this.stillFor > 40 && this.clouds.ready && !this.clouds.job && !this.clouds.sweeping; }
+  get settled() { return !!this.apart || (this.clouds.ready && this.clouds.rest.settled); }
+  // the first finished picture of a view that has just come to rest is on its way: every frame helps
+  get hurry() { return this.clouds.rest.hurry; }
 
   // what the sky's and the land's shaders share: the light, the air, the pictures of the land
   _scene(p, s) {
@@ -927,7 +974,7 @@ export class SkyRenderer {
     if (u.u_bounce) gl.uniform1f(u.u_bounce, s.env.bounce ?? 0);
     if (u.u_lid) gl.uniform3fv(u.u_lid, s.env.lid || ZERO3);
     if (u.u_clock) gl.uniform1f(u.u_clock, (s.clock || 0) % 1000);
-    this._bind(p, "u_shadow", this.shadows[this.shB].tex[0]);
+    this._bind(p, "u_shadow", this.shadow?.tex[0] || this.shadows[2].tex[0]);
     this.clouds.sweepUniforms(p, s);
     if (u.u_shadowSpan) gl.uniform1f(u.u_shadowSpan, this.shadowSpan);
     gl.uniform3fv(u.u_sunDir, e.sunDir);
@@ -1108,9 +1155,7 @@ export class SkyRenderer {
     if (u.u_rayRes) gl.uniform2f(u.u_rayRes, rays.w, rays.h);
     if (u.u_jitter) gl.uniform2f(u.u_jitter, ...(this.clouds.jit || [0.5, 0.5]));
     if (u.u_flashOn) gl.uniform1f(u.u_flashOn, this.ready && (s.flashes || []).some((f) => f.i > 0.001) ? 1 : 0);
-    this._bind(p, "u_shadow", this.shadows[this.shA].tex[0]);
-    this._bind(p, "u_shadowB", this.shadows[this.shB].tex[0]);
-    gl.uniform1f(u.u_shMix, this.shMix);
+    this._bind(p, "u_shadow", this.shadow?.tex[0] || this.shadows[2].tex[0]);
     this.clouds.sweepUniforms(p, s);
     gl.uniform1f(u.u_shadowSpan, this.shadowSpan);
     gl.uniform3fv(u.u_sunDir, e.sunDir);
@@ -1211,8 +1256,10 @@ export class SkyRenderer {
     this.frameNo++;
     this.keyA = s.weather.a; this.keyB = s.weather.b;
     this.gl.disable(this.gl.BLEND);
+    this.clouds.rest.end();
     this._sky(s);
     this._air2(s, now, true);
+    this._shade(s, now, true);
     this.ground.draw(s, this.distFB);
     this._background(s);
     this._starPoints(s, now);
@@ -1229,9 +1276,16 @@ export class SkyRenderer {
     });
   }
 
-  dispose() {
-    const ext = this.gl.getExtension("WEBGL_lose_context");
-    ext?.loseContext();
+  // The Sky has been closed for a while: the picture-sized buffers go back (three hundred megabytes on a big screen).
+  // resize() makes them again.
+  shrink() {
+    if (this.lost || !this.bg) return;
+    const C = this.clouds;
+    C.rest.drop();
+    for (const t of [this.bg, C.cur, C.sum, ...(C.pic || [])]) this._free(t);
+    this.bg = C.cur = C.sum = C.pic = null;
+    this.ground.free(); this.ground.W = 0;
+    this.canvas.width = this.canvas.height = 2; this.W = 0;
   }
 }
 

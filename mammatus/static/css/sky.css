@@ -11,6 +11,7 @@ body.sky-open .marker, body.sky-open .loadingbar, body.sky-open .popover:not(.pa
 .sky-head, .sky-column, .sky-dock, .sky-status { transition: opacity .3s ease; }
 .sky-dock { transition-delay: .06s; } .sky-column { transition-delay: .12s; }
 .sky-ui.hush .sky-head, .sky-ui.hush .sky-column, .sky-ui.hush .sky-status, .sky-ui.hush2 .sky-dock { opacity: 0; pointer-events: none; transition: opacity .2s ease; }
+.sky-ui.hush.film:not(.hush2) .sky-status { opacity: 1; }      /* (what to expect of a sunset stays up while it plays) */
 .sky-ui.hush .sky-head > *, .sky-ui.hush .sky-column > *, .sky-ui.hush2 .sky-dock > * { pointer-events: none; }
 
 /* ------------------------------------------------------------------ where you are */
@@ -136,7 +137,7 @@ body.sky-open .marker, body.sky-open .loadingbar, body.sky-open .popover:not(.pa
 .sky-status { position: fixed; left: calc(var(--rail) / 2 + 50vw); bottom: calc(var(--above-tl) + 2px); transform: translate(-50%, 6px); max-width: min(560px, calc(100vw - var(--rail) - 150px)); width: max-content; padding: 9px 16px; border-radius: 13px; font-size: 13.5px; font-weight: 600; line-height: 1.4; text-align: center; background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow); opacity: 0; transition: opacity .25s, transform .25s; pointer-events: none !important; display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 14px; }
 .sky-status.on { opacity: 1; transform: translate(-50%, 0); }
 .sky-status.on button { pointer-events: auto; }
-.sky-ui.hush .sky-status.on button { pointer-events: none; }
+.sky-ui.hush .sky-status.on button { pointer-events: none; } .sky-ui.hush.film:not(.hush2) .sky-status.on button { pointer-events: auto; }
 .sky-status.err { color: #ffb8b3; }
 
 /* the glass you are looking through */
@@ -208,7 +209,7 @@ body.sky-open .marker, body.sky-open .loadingbar, body.sky-open .popover:not(.pa
 .sky-frz span { position: absolute; left: 96px; top: -10px; font-size: 12px; font-weight: 650; color: #b4eaff; text-shadow: 0 1px 3px rgba(0,0,0,.85); white-space: nowrap; }
 .sky-col { position: absolute; left: 0; top: 0; width: 0; border-left: 1px dashed rgba(255,255,255,.3); will-change: transform; }
 .sky-ui.noruler .sky-ruler, .sky-ui.noruler .sky-layers, .sky-ui.noruler .sky-winds, .sky-ui.noruler .sky-obs { opacity: 0; pointer-events: none !important; }
-.sky-ui.noruler .sky-layers * { pointer-events: none; }
+.sky-ui.noruler .sky-layers * { pointer-events: none; visibility: hidden; }
 .sky-layers { position: fixed; left: calc(var(--rail) + 112px); top: 0; width: 0; height: 0; }
 .sky-tag { position: absolute; left: 0; top: 0; display: grid; padding: 6px 13px 7px 17px; border-radius: 12px; text-align: left; white-space: nowrap; background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow); will-change: transform; }
 .sky-tag:hover { background: var(--panel-3); }
@@ -268,12 +269,14 @@ body.sky-bare #skycanvas { cursor: none; }
   .pl-top .tp { font-size: 14px; padding-right: 6px; }
   .pl-there { padding: 0 12px; font-size: 12px; }
   .pl-say { padding: 0 8px 6px 12px; font-size: 12.5px; gap: 6px; align-items: center; }
-  .sky-place:not(.open) .pl-say > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sky-place:not(.open) .pl-say > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .sky-place:not(.open) .pl-name { min-height: 30px; margin-bottom: -3px; } .sky-place .pl-say { min-height: 30px; }
   .pl-say i { height: 19px; min-width: 21px; font-size: 11.5px; }
   .pl-list { max-height: calc(100dvh - var(--above-tl) - 250px - var(--safe-t)); padding: 4px; }
   .su-r { padding: 4px 7px; gap: 9px; }
   .pl-why { padding: 8px 12px 10px; font-size: 13px; }
-  .sky-place:not(.open):not(.told) .pl-why { display: none; }
+  .sky-place:not(.open):not(.told):not(.away) .pl-why { display: none; }
+  .sky-place.away:not(.open):not(.told) .pl-why p, .sky-place.away:not(.open):not(.told) .pl-why .btn:not(:last-child) { display: none; }
   .sky-die { width: 44px; padding: 0; justify-content: center; } .sky-die .lb { display: none; }
   .sky-column { top: calc(var(--gap) + 52px + var(--safe-t)); gap: 6px; }
   .sky-alt { height: min(266px, calc(100dvh - var(--above-tl) - 190px - var(--safe-t))); grid-template-rows: 32px 1fr 32px; }

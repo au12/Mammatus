@@ -14,6 +14,8 @@ import { ICY, PLANET, dirWord, upWord, far, heightOne, heightRange, moonName } f
 
 // a height that stays in one piece at the end of a line
 const whole = (s) => h("span", { style: { whiteSpace: "nowrap" } }, s);
+// (storms and anvils travel with their cover between two hours: view.js)
+const moved = (q, by) => (by ? { ...q, x: q.x + by[0], y: q.y + by[1] } : q);
 const bearingOf = (q) => ({ ...q, d: Math.hypot(q.x, q.y), az: Math.atan2(q.x, q.y) / DEG });
 
 export const Cards = {
@@ -23,16 +25,16 @@ export const Cards = {
   standsOut(asked = false) {
     const f = this.cur, hd = f?.head;
     if (!hd) return {};
-    if (asked) return { mam: hd.mam ? bearingOf(hd.mam) : null, storm: (hd.cells || []).map(bearingOf).sort((a, b) => a.d - 12 * a.w - (b.d - 12 * b.w))[0] || null };
+    if (asked) return { mam: hd.mam ? bearingOf(moved(hd.mam, this.anvilAt)) : null, storm: (hd.cells || []).map((c) => bearingOf(moved(c, this.stormAt))).sort((a, b) => a.d - 12 * a.w - (b.d - 12 * b.w))[0] || null };
     const lid = 1 - hd.layers.filter((l) => l.base < 5000 && !["Cb", "TCu"].includes(l.genus) && l.top / 1000 > (this.altNow || 0)).reduce((a, l) => a * (1 - clamp(l.cover, 0, 1)), 1);
     if (lid > 0.7) return {};
     const thin = hd.layers.filter((l) => l.top / 1000 > (this.altNow || 0)).reduce((a, l) => a * (1 - clamp(l.cover, 0, 1)), 1), aurora = thin > 0.4 ? this.auroraWords?.(this.t) || null : null;
     const sight = hd.sfc?.vis ? Math.max(12, hd.sfc.vis / 1000 * 2.4) : 60;
-    const storm = hd.layers.some((l) => l.genus === "Cb") ? null : (hd.cells || []).filter((c) => c.w > 0.3).map(bearingOf).filter((c) => c.d < Math.min(56, sight)).sort((a, b) => a.d - b.d)[0] || null;
-    return { mam: hd.mam && (this.altNow || 0) * 1000 < hd.mam.base ? bearingOf(hd.mam) : null, storm, aurora };
+    const storm = hd.layers.some((l) => l.genus === "Cb") ? null : (hd.cells || []).filter((c) => c.w > 0.3).map((c) => bearingOf(moved(c, this.stormAt))).filter((c) => c.d < Math.min(56, sight)).sort((a, b) => a.d - b.d)[0] || null;
+    return { mam: hd.mam && (this.altNow || 0) * 1000 < hd.mam.base ? bearingOf(moved(hd.mam, this.anvilAt)) : null, storm, aurora };
   },
   // ---------------------------------------------------------------- what there is to see from here
-  listOpen() { return this._listOpen ?? !(isMobile() || innerHeight < 560); },
+  listOpen() { return this._listOpen ?? !(isMobile() || innerHeight < 560 || this.view.mode === "side"); },
   openList(on) { this._listOpen = on; if (this.closer) this._listFolded = false; this.renderList(); },
   renderList() {
     if (!this.placeEl) return;
@@ -99,8 +101,9 @@ export const Cards = {
       acts.length || more ? h("div", { class: "sc-b" }, ...acts.map((a, i) => h("button", { class: `btn sm${i ? "" : " primary"}`, onclick: a.fn }, a.ic ? h("span", { html: icon(a.ic, 16) }) : null, a.label)), more) : null, box);
     // (up with a finger for the rest, down to put it away)
     let y0 = null;
-    head.addEventListener("pointerdown", (e) => { if (!e.target.closest("button")) y0 = e.clientY; });
-    window.addEventListener("pointerup", (e) => { if (y0 == null) return; const d = e.clientY - y0; y0 = null; if (d < -24) grow(true); else if (d > 36) { if (this.card?.classList.contains("full")) grow(false); else this.closeCard(); } }, { once: true });
+    head.addEventListener("pointerdown", (e) => { if (e.target.closest("button")) return; y0 = e.clientY; try { head.setPointerCapture(e.pointerId); } catch { /* gone already */ } });
+    head.addEventListener("pointercancel", () => { y0 = null; });
+    head.addEventListener("pointerup", (e) => { if (y0 == null) return; const d = e.clientY - y0; y0 = null; if (d < -24) grow(true); else if (d > 36) { if (this.card?.classList.contains("full")) grow(false); else this.closeCard(); } });
     this.ui.append(this.card);
     this.clearTheCard();
     return this.card;
@@ -131,7 +134,7 @@ export const Cards = {
   showMammatus() {
     const { mam } = this.standsOut(true), c = MAMMATUS;
     if (!mam) return;
-    const over = mam.over > 0.2, side = this.view.mode === "side", storm = (this.cur.head.cells || []).map(bearingOf).sort((a, b) => a.d - b.d)[0];
+    const over = mam.over > 0.2, side = this.view.mode === "side", storm = (this.cur.head.cells || []).map((c) => bearingOf(moved(c, this.stormAt))).sort((a, b) => a.d - b.d)[0];
     if (!side) this.turnTo(over ? null : mam.az, over ? Math.max(this.view.look, 34) : clamp(Math.atan2(mam.base / 1000 - (this.altNow || 0), Math.max(mam.d, 5)) / DEG, 12, 48), null, 1100);
     this.showCard({ art: cloudArt("mammatus"), title: c.name, say: [`${c.like} · `, whole(`${heightOne(mam.base)} up`)], body: c.what, day: c.day, fun: c.fun, learn: "cloud:mammatus",
       facts: [["They hang at", heightOne(mam.base)], storm && ["The storm", `${milesWords(storm.d)} to the ${dirWord(storm.az)}`]].filter(Boolean),
@@ -205,7 +208,7 @@ export const Cards = {
       // the pouches under an anvil, and the tower of a storm that isn't overhead, are not one of the layers
       const cell = (hd.cell || 3000) / 1000, at = (v) => clamp(Math.round(v / cell + hd.n / 2 - 0.5), 0, hd.n - 1);
       if (out.mam && z > out.mam.base - 1700 && z < out.mam.base + 350 && this.cur.anvil[(at(py) * hd.n + at(px)) * 2 + 1] * hd.mammatus > 0.2) { this.showMammatus(); this.turn = null; return; }
-      const tower = out.storm && (hd.cells || []).map(bearingOf).filter((c) => c.w > 0.25 && Math.hypot(c.x - px, c.y - py) < 13 && z > c.base - 400 && z < c.top + 600).sort((a, b) => Math.hypot(a.x - px, a.y - py) - Math.hypot(b.x - px, b.y - py))[0];
+      const tower = out.storm && (hd.cells || []).map((c) => bearingOf(moved(c, this.stormAt))).filter((c) => c.w > 0.25 && Math.hypot(c.x - px, c.y - py) < 13 && z > c.base - 400 && z < c.top + 600).sort((a, b) => Math.hypot(a.x - px, a.y - py) - Math.hypot(b.x - px, b.y - py))[0];
       if (tower) { this.showStorm(tower); this.turn = null; return; }
       const L = [...this.cur.head.layers].map((l) => [Math.max(l.base - z, z - l.top, 0) - 60 * l.cover, l]).sort((a, b) => a[0] - b[0])[0]?.[1];
       if (L) { this.showLayer(L); this.sayEl.append(` · ${far(pk.cloud)} away`); return; }

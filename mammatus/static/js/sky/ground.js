@@ -334,7 +334,7 @@ export class Ground {
       gl.uniform4fv(u.u_trees, tu);
       gl.uniform1f(u.u_enc, enc);
       gl.uniform1f(u.u_shadowSpan, r.shadowSpan);
-      r._bind(p, "u_shadow", r.shadows[r.shB].tex[0]);
+      r._bind(p, "u_shadow", r.shadow?.tex[0] || r.shadows[2].tex[0]);
       r._bind(p, "u_pics", this.pics, gl.TEXTURE_2D_ARRAY);
       r._bind(p, "u_skyLUT", r.skyLUT.tex[0]);
       r._bind(p, "u_moonLUT", r.moonLUT.tex[0]);
@@ -405,6 +405,8 @@ export class Ground {
     blit(0, gl.COLOR_BUFFER_BIT);
     blit(0, gl.DEPTH_BUFFER_BIT);
     blit(1, gl.COLOR_BUFFER_BIT);
+    // (a phone's graphics need not write the four samples out to memory: they have been used)
+    gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.DEPTH_ATTACHMENT]);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     // ---- and how far off it all is

@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.0.1 — 2026-12-26
+
+The clouds move like clouds now: they glide without a shimmer, live while they drift, and keep to the wind in every direction. The Sky draws far less while you only look, and a long list of small annoyances is gone.
+
+### Changed
+- **Clouds glide.** While you stand still the Sky draws whole pictures of single moments and carries them along the wind, one into the next. The faint shimmer at their edges is gone, and so are the small jumps every half minute.
+- **Clouds live.** The heads of a cumulus swell, lean and sink on their way across the sky, each in its own time, as they did in the simulation they come from. Layers change more slowly, cirrus hardly at all.
+- **They stay sharp while you look round.** Turning the view used to soften them until you stopped.
+- **Any hour runs on.** Pick a time and the sun, the stars and the clouds go on from there at their true speed. Only a sunset or a sunrise rests where it is best.
+- **Play starts at a minute a second,** the speed at which clouds are at their best. *Whole day* is beside it. It stops by itself when nobody has touched it for a few minutes.
+- **Sunset says what to expect before it begins,** and a second tap goes straight to its end.
+- **Dragging and zooming hold on to what is under your finger** or pointer, at the edge of the picture, too, and the wheel glides.
+- **Battery saver belongs to the device,** no longer to the account: switching it off on a laptop doesn't touch your phone.
+
+### Faster
+- **Much less work while you look.** In a test scene of drifting cumulus the drawing work at rest fell to a twelfth on a laptop's settings and to about a fifth on a phone's (measured in software, not yet on a real battery). The land and the sky are redrawn a few times a second instead of with every picture, the page sleeps between two pictures, and under *Learn* or *Settings* it draws nothing. The map rests under *Learn*, too.
+- **Phones stay cooler.** Where the browser doesn't say how hard the graphics work (every phone, Firefox, Safari) the Sky stops short of its finest level. A screen of 120 a second is held to sixty.
+- **Memory is handed back** a minute after you leave the Sky.
+
+### Fixed
+- **Clouds blown west or south stood and jumped** in steps of several meters, with torn edges: any wind from the north or the east.
+- **Some Android phones may not have been able to open the Sky at all:** one of its shaders asked for more than their graphics allow.
+- **The Sky opened at the map's full hour** instead of now, and after an hour in your pocket "Now" was still the old hour.
+- **One lost request switched the forecast to an estimate** until you changed the place. If the clouds can't be fetched it says so, offers *Try again*, and tries by itself.
+- **A phone that takes the graphics away** (short of memory, long in the background) ended the Sky until a reload. It comes back where it was.
+- **An iPhone in Low Power Mode was taken for a slow one** and got the coarsest picture for two weeks.
+- **A black flash** when the level of detail changed.
+- **Cirrus jumped once an hour,** cloud shadows moved in steps, and mammatus and lightning stayed behind when their storm moved on.
+- **Forecast, pressed in the Sky, closed itself,** and the map went back to an earlier view.
+- **Taps that stop something no longer open a card,** a hand that puts the day strip down no longer sets it rolling, Play after *Stars* works at the first press, Space presses the button that has the focus, and Escape leaves one thing at a time.
+- **With motion turned off** the controls could stay hidden after arriving, and lightning flickered. It is one soft swell now.
+- **After an update** a page still open could no longer open the Sky.
+- **Sound that was left on** starts with the first tap in Safari.
+
 ## 2.0.0 — 2026-12-25
 
 The sky, redrawn. Clouds are shaped like real ones, lit like real ones and drift at their true speed; the night has a telescope, the space station and the aurora; one button takes you to somebody else's sky, as it is at this minute; and everything goes by its true name.

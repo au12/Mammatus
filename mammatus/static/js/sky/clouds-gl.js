@@ -74,25 +74,17 @@ void main() {
   o = vec4(clamp((dome + 0.35) / 1.45, 0.0, 1.0), clamp(s1 * 1.05 + 0.5, 0.0, 1.0), clamp(s2 * 1.05 + 0.5, 0.0, 1.0), clamp(t1, 0.0, 1.0));
 }`;
 
-// the simulation's tile: the picture it is kept in (8 x 8 slices, the lowest first) into a volume. r: how far inside
-// the nearest cloud's surface (from -900 to 500 m). g, the same all along y: where that surface has to be put for
-// a share x of the level to be cloud
+// the simulation's tile: each of its four moments, kept as a picture (8 x 8 slices, the lowest first), into a channel of
+// one volume: how far inside the nearest cloud's surface every spot is (from -900 to 500 m)
 export const LES_FS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp sampler2D;
 uniform sampler2D u_src;
 uniform float u_z;             // the slice being drawn
-uniform float u_cut[384];      // 16 levels by 24 shares, the shares (i / 23) squared
 out vec4 o;
-float cutAt(int j, int i) { return u_cut[clamp(j, 0, 15) * 24 + clamp(i, 0, 23)]; }
 void main() {
-  ivec2 p = ivec2(gl_FragCoord.xy);
   int k = int(u_z);
-  float c = texelFetch(u_src, ivec2(k % 8, k / 8) * 256 + p, 0).r;
-  float x = sqrt(float(p.x) / 255.0) * 23.0, y = clamp((u_z + 0.5) / 4.0 - 0.5, 0.0, 15.0);
-  int i = int(x), j = int(y);
-  float cut = mix(mix(cutAt(j, i), cutAt(j, i + 1), x - float(i)), mix(cutAt(j + 1, i), cutAt(j + 1, i + 1), x - float(i)), y - float(j));
-  o = vec4(c, clamp((cut + 0.9) / 1.4, 0.0, 1.0), 0.0, 1.0);
+  o = vec4(texelFetch(u_src, ivec2(k % 8, k / 8) * 256 + ivec2(gl_FragCoord.xy), 0).r);
 }`;
 
 // ------------------------------------------------------------------ the shape of the clouds
@@ -103,9 +95,14 @@ uniform highp sampler3D u_noise;
 uniform highp sampler3D u_les;
 uniform highp sampler2D u_sheet;   // four patterns side by side in one: cells, rolls, fibres, hooks
 uniform sampler2D u_anvil;
-uniform float u_rise;              // km the small shapes have climbed through the cloud
+uniform float u_rise;              // km the lobes of a storm have climbed
 uniform float u_fall;              // km rain has fallen
+uniform vec3 u_turn;               // how far round the heads on a cloud have come in turning over (radians): those of half a mile, of 200 m, of 50 m
+uniform vec4 u_morph;              // how far the patches of a sheet have changed: the wide ones, the small ones; and those of cirrus
+uniform vec4 u_when;               // which of the simulation's four moments it is: a share of each
+uniform vec4 u_share[48];          // where its surface has to be put (km) for a share of a level to be cloud: 8 levels by 24 shares, (i / 23) squared
 uniform float u_mammatus;
+uniform vec2 u_anvilAt;            // (km the anvils have come since the hour of their map)
 uniform float u_ext;
 uniform float u_appear;            // 0..1: clouds condensing in when a place opens
 const mat2 ROT_B = mat2(0.8508, 0.5255, -0.5255, 0.8508), ROT_C = mat2(0.7986, -0.6018, 0.6018, 0.7986);
@@ -159,6 +156,14 @@ bool weather(vec3 p) {
   return true;
 }
 
+float cutAt(int j, int i) { int k = j * 24 + i; return u_share[k >> 2][k & 3]; }
+float cutFor(float share, float h) {
+  float x = sqrt(share) * 23.0, y = clamp(h * 8.0 - 0.5, 0.0, 7.0);
+  int i = min(int(x), 22), j = min(int(y), 6);
+  vec2 f = vec2(x - float(i), y - float(j));
+  return mix(mix(cutAt(j, i), cutAt(j, i + 1), f.x), mix(cutAt(j + 1, i), cutAt(j + 1, i + 1), f.x), f.y);
+}
+
 // Heaps: the simulation's clouds, their surface moved out or in to give the cover the model asks for, with domes on it
 // from half a mile across down to ten metres.
 float heapAt(vec3 p, float foot, int fine) {
@@ -171,7 +176,13 @@ float heapAt(vec3 p, float foot, int fine) {
   vec4 big = textureLod(u_noise, vec3(ROT_C * q / 43.0, 0.37), lodOf(foot, 43.0));
   float grown = mix(0.55, 1.14, smoothstep(0.2, 0.75, big.g)), ragged = smoothstep(0.55, 0.95, big.b);
   float zb = p.z - gBase, turned = smoothstep(-0.02, 0.16, zb);
-  vec3 qr = vec3(ROT_B * q, p.z - 0.4 * u_rise);
+  // How a cumulus lives: a head swells and climbs for some minutes, then slumps and frays while the ones beside it
+  // rise. Each has its own turn, and every size its own pace: half a mile in a quarter of an hour, fifty metres in
+  // two minutes. (Slid up through the cloud all together, as one, they would run past like a belt.)
+  float at = u_turn.x + 14.0 * big.r + 9.0 * big.a, full = sin(at), going = cos(at);      // full: -1 slumped .. 1 at its fullest; going: up, or back
+  ragged = clamp(ragged + 0.30 * smoothstep(0.1, 0.9, -going) - 0.12 * smoothstep(0.1, 0.9, going), 0.0, 1.0);
+  float climb = 0.11 * full;
+  vec3 qr = vec3(ROT_B * q, p.z - climb);
   // (only its larger shapes: read whole, its fine grain would tear the outline)
   vec4 n0 = textureLod(u_noise, qr / 6.4 + vec3(0.11, 0.47, 0.83), max(lodOf(foot, 6.4), 1.7));
   float dS = -9.0, dD = -9.0, fillS = 1.0;
@@ -184,9 +195,8 @@ float heapAt(vec3 p, float foot, int fine) {
     // (pushed about by half a mile's swell, so no outline is as round as the distance field would have it)
     vec2 w = (vec2(n0.g, n0.b) - 0.5) * 0.42;
     float z = (clamp(hh, 0.0, 1.0) * 63.0 + 0.5) / 64.0;
-    float v = textureLod(u_les, vec3((q + w) / T, z), clamp(log2(foot * 256.0 / T), 0.0, 8.0)).r;
-    float cut = textureLod(u_les, vec3((c * 255.0 + 0.5) / 256.0, 0.5, z), 0.0).g;
-    dS = (v - cut) * 1.4 * k + domes(n0.r) * 0.8 * 0.30 * turned - 0.085 * (1.0 - smoothstep(0.0, 0.15, zb));     // (drawn in a little at its foot: no skirts)
+    float v = dot(textureLod(u_les, vec3((q + w) / T, z), clamp(log2(foot * 256.0 / T), 0.0, 8.0)), u_when) * 1.4 - 0.9;
+    dS = (v - cutFor(c, clamp(hh, 0.0, 1.0))) * k + (domes(n0.r) * 0.8 * 0.30 + 0.05 * full) * turned - 0.085 * (1.0 - smoothstep(0.0, 0.15, zb));     // (drawn in a little at its foot: no skirts)
     // (a dome over each, and nothing above the highest)
     dS = min(dS, (1.06 - hh) * gThick * 0.75 + 0.05);
     // far off, where one cloud is smaller than the sample, what is left is their mean
@@ -195,7 +205,7 @@ float heapAt(vec3 p, float foot, int fine) {
   }
   if (deep > 0.0) {
     // A storm's outline is the model's; on it stand lobes a mile across, with smaller ones on those.
-    vec4 A = textureLod(u_noise, vec3(q, p.z - 1.4 * u_rise) / 12.8 + vec3(0.21, 0.63, 0.17), lodOf(foot, 12.8));
+    vec4 A = textureLod(u_noise, vec3(q, p.z - u_rise) / 12.8 + vec3(0.21, 0.63, 0.17), lodOf(foot, 12.8));
     vec4 W = textureLod(u_noise, vec3(ROT_C * q, p.z - 0.7 * u_rise) / 25.6 + vec3(0.43, 0.07, 0.59), max(lodOf(foot, 25.6), 1.4));
     float push = domes(W.r) * 3.2 * 0.70 + domes(A.r) * 1.6 * 0.62 + (A.g - 0.5) * 0.5;
     float side = (gCov * (0.4 + 0.6 * u_appear) - 0.42) * 3.0;
@@ -210,13 +220,22 @@ float heapAt(vec3 p, float foot, int fine) {
   gUp = clamp(h, 0.0, 1.0);
   if (d < -0.27) { gDist = d < -0.8 ? 0.62 * d + 0.21 : 0.5 * (d + 0.23); return 0.0; }
   // the surface: domes from 200 m down to 10. They stand out of the sides and top; the base stays flat.
-  vec3 qn = vec3(ROT_B * q, p.z - u_rise) + (n0.gbr - 0.5) * 0.16;
-  vec4 n1 = textureLod(u_noise, qn / 1.6 + vec3(0.11, 0.47, 0.83), lodOf(foot, 1.6));
+  vec3 qn = vec3(ROT_B * q, p.z) + (n0.gbr - 0.5) * 0.16, up1 = vec3(0.0, 0.0, climb + 0.045 * sin(u_turn.y + 11.0 * n0.g + 7.0 * n0.b));
+  vec4 n1 = vec4(0.0);
+  if (deep < 1.0) n1 = textureLod(u_noise, (qn - up1) / 1.6 + vec3(0.11, 0.47, 0.83), lodOf(foot, 1.6));
+  if (deep > 0.0) {
+    // (a storm's tower boils up all the time, and what is on it goes along)
+    vec4 m1 = textureLod(u_noise, (qn - vec3(0.0, 0.0, u_rise)) / 1.6 + vec3(0.11, 0.47, 0.83), lodOf(foot, 1.6));
+    n1 = mix(n1, m1, deep);
+    if (deep > 0.5) up1.z = u_rise;
+  }
+  qn -= up1;
   float amp = mix(1.25, 0.60, ragged) * mix(0.45, 1.0, turned) * (1.0 - 0.35 * deep);
   d += domes(n1.r) * 0.2 * amp + (n1.a - 0.5) * mix(0.02, 0.16, ragged);
   if (fine > 0 && foot < 0.05) {
     vec3 q2 = qn + (n1.gba - 0.5) * 0.07;
-    vec4 n2 = textureLod(u_noise, (q2 - vec3(0.0, 0.0, 0.6 * u_rise)) / 0.4 + vec3(0.71, 0.19, 0.31), lodOf(foot, 0.4));
+    q2.z -= 0.013 * sin(u_turn.z + 9.0 * n1.g + 6.0 * n1.b);
+    vec4 n2 = textureLod(u_noise, q2 / 0.4 + vec3(0.71, 0.19, 0.31), lodOf(foot, 0.4));
     d += (domes(n2.r) * 0.05 * amp * 1.3 + (n2.a - 0.5) * mix(0.010, 0.045, ragged)) * (1.0 - smoothstep(0.025, 0.05, foot));
   }
   // (every size of dome adds its own slope, so near the surface the distance can be trusted only a third of the way)
@@ -234,14 +253,16 @@ float heapAt(vec3 p, float foot, int fine) {
 float sheetAt(vec3 p, float foot, int fine) {
   float h = (p.z - gBase) / gThick;
   vec2 q = p.xy - gDrift.xy;
-  vec4 A = textureLod(u_noise, vec3(ROT_C * q / 25.6, 0.13 + 0.03 * h), lodOf(foot, 25.6));
-  vec4 B = textureLod(u_noise, vec3(q / 6.4, 0.61 + 0.06 * h), max(lodOf(foot, 6.4), 1.5));
+  // (patches thicken and thin where they are, without going anywhere: the noise is read a little further on)
+  vec4 A = textureLod(u_noise, vec3(ROT_C * q / 25.6, 0.13 + 0.03 * h + u_morph.x), lodOf(foot, 25.6));
+  vec4 B = textureLod(u_noise, vec3(q / 6.4, 0.61 + 0.06 * h + u_morph.y), max(lodOf(foot, 6.4), 1.5));
   float T = gTile.y, cellKm = T / 30.0;
   float swell = clamp(0.5 + (A.g - 0.5) * 1.35 + (B.g - 0.5) * 0.55, 0.0, 1.0);
   float H = swell, lost = 0.0;
   if (gCell > 0.01) {
     // cells, and in places rolls lying across the wind
-    vec2 u = (mat2(gDir.x, -gDir.y, gDir.y, gDir.x) * q + (vec2(A.g, A.b) - 0.5) * 3.0 * cellKm) / T;
+    // (turned about the viewer, not about wherever the drift began: a wind that veers a little would throw them for miles)
+    vec2 u = (mat2(gDir.x, -gDir.y, gDir.y, gDir.x) * p.xy - vec2(gDrift.z, 0.0) + (vec2(A.g, A.b) - 0.5) * 3.0 * cellKm) / T;
     vec4 S = textureLod(u_sheet, u.yx, clamp(log2(foot * 1024.0 / T), 0.0, 9.0));
     float x = mix(S.r, S.g, smoothstep(0.50, 0.62, A.b * 0.6 + B.b * 0.25 + 0.075));
     // (far off, where a cell is smaller than the sample, what is left is their mean)
@@ -265,7 +286,7 @@ float sheetAt(vec3 p, float foot, int fine) {
   if (d < -0.20) { gDist = 0.55 * (d + 0.15); return 0.0; }
   // grain: small heads on the cells, shreds and streaks underneath
   float big = clamp(cellKm / 0.8, 0.25, 1.0), k = mix(0.30, 1.0, gCell) * big;
-  vec3 qn = vec3(ROT_B * q, p.z - 0.5 * u_rise) + (B.gbr - 0.5) * 0.10;
+  vec3 qn = vec3(ROT_B * q, p.z - 0.030 * sin(u_turn.y + 12.0 * B.a)) + (B.gbr - 0.5) * 0.10;
   vec4 n1 = textureLod(u_noise, qn / (big > 0.6 ? 1.6 : 0.4) + vec3(0.31, 0.77, 0.13), lodOf(foot, big > 0.6 ? 1.6 : 0.4));
   d += (domes(n1.r) * 0.2 * 0.34 * gCell + (n1.a - 0.5) * 0.075 + (n1.g - 0.5) * 0.06) * k;
   if (fine > 0 && foot < 0.05 && big > 0.6) {
@@ -284,7 +305,7 @@ float cirrusAt(vec3 p, float foot) {
   float h = clamp((p.z - gBase) / gThick, 0.0, 1.0);
   vec2 r = vec2(dot(p.xy, gDir), dot(p.xy, vec2(-gDir.y, gDir.x)));
   r.x -= gDrift.z;
-  vec4 A = textureLod(u_noise, vec3(r / 51.2, 0.29), lodOf(foot, 51.2)), B = textureLod(u_noise, vec3(r / 12.8, 0.71 + 0.05 * h), lodOf(foot, 12.8));
+  vec4 A = textureLod(u_noise, vec3(r / 51.2, 0.29 + u_morph.z), lodOf(foot, 51.2)), B = textureLod(u_noise, vec3(r / 12.8, 0.71 + 0.05 * h + u_morph.w), lodOf(foot, 12.8));
   // (the fibres hang: each level's are further behind the higher it is above)
   vec2 u = vec2(r.x + (gTop - p.z) * 2.2, r.y + (gTop - p.z) * 0.35) + (vec2(A.g, A.b) - 0.5) * vec2(6.0, 2.4) + (vec2(B.g, B.b) - 0.5) * vec2(0.9, 0.35);
   float T = 38.4;
@@ -316,7 +337,7 @@ float scudAt(vec3 p, float foot) {
   if (under < 0.02 || under > 0.55 || gHeap > 0.9 || gCir > 0.9 || gCov < 0.5 || gLand > 0.5) return 0.0;
   float wet = smoothstep(0.03, 0.25, gRain) * (1.0 - gHeap) * (1.0 - gCir) * smoothstep(0.5, 0.9, gCov);
   if (wet < 0.02) return 0.0;
-  vec3 q = vec3(ROT_C * (p.xy - gDrift.xy * 1.08), p.z - 2.0 * u_rise);
+  vec3 q = vec3(ROT_C * (p.xy - gDrift.xy * 1.08), p.z - 0.5 * u_rise);
   vec4 A = textureLod(u_noise, vec3(q.xy / 6.4, q.z / 3.2 + 0.2), lodOf(foot, 6.4));
   vec4 n = textureLod(u_noise, vec3(q.xy, q.z * 1.5) / 1.6 + (A.gba - 0.5) * 0.22 + 0.41, lodOf(foot, 1.6));
   float hang = smoothstep(0.55, 0.34, under) * smoothstep(0.02, 0.10, under);
@@ -358,13 +379,13 @@ float sigmaFull() {
 // pouches hanging under a storm's anvil
 float mammatusAt(vec3 p, float foot) {
   if (u_mammatus < 0.01) return 0.0;
-  vec2 an = texture(u_anvil, mirrorUV(p.xy / BOX + 0.5)).rg;
+  vec2 an = texture(u_anvil, mirrorUV((p.xy - u_anvilAt) / BOX + 0.5)).rg;
   float s = an.g * u_mammatus;
   if (s < 0.02) return 0.0;
   float below = an.r * ZTOP - p.z;
   if (below < -0.08 || below > 1.5) return 0.0;
   // (each pouch a ball let down from the anvil: the noise's largest domes, about a mile across)
-  vec3 q = vec3((p.xy - gDrift.xy) / 12.8, 0.31 + u_rise / 51.2);
+  vec3 q = vec3((p.xy - gDrift.xy) / 12.8, 0.31 + u_rise / 25.6);
   vec4 n = textureLod(u_noise, q, max(lodOf(foot, 12.8), 1.2));
   float ball = clamp((n.r - 0.30) / 0.52, 0.0, 1.0);
   float depth = s * 1.1 * sqrt(ball);
@@ -375,7 +396,7 @@ float mammatusAt(vec3 p, float foot) {
 // falling rain and snow: curtains streaked downward, trailing behind the cloud that drops them
 vec2 trail(float z) { return gDir * 0.6 * z; }
 float curtain(vec3 p, float snow, float foot) {
-  float fall = u_fall * mix(1.0, 0.18, snow);
+  float fall = u_fall * mix(1.0, 0.15, snow);
   p.xy -= trail(p.z);
   vec2 q = p.xy - gDrift.xy;
   vec4 a = textureLod(u_noise, vec3(q / 12.8, p.z / 25.6) + vec3(0.13, 0.57, 0.91), lodOf(foot, 12.8));
@@ -937,6 +958,7 @@ uniform mat4 u_invVP, u_prevVP;
 uniform vec3 u_camPos, u_prevPos;
 uniform vec2 u_res, u_rayRes, u_jit;
 uniform float u_alpha;             // how much a ray right on a pixel counts against what is there
+uniform float u_floor;             // ... and the least any ray counts
 uniform float u_box;               // how far history may stray from the rays round it, in their spread
 uniform float u_reset, u_unit, u_far, u_zOff;
 uniform vec2 u_bands[6];
@@ -960,8 +982,8 @@ void main() {
   vec2 uv = gl_FragCoord.xy / u_res;
   vec2 f = uv * u_rayRes - u_jit;                  // in cells: ray k goes through k + u_jit
   ivec2 i0 = ivec2(floor(f + 0.5)), lim = ivec2(u_rayRes) - 1;
-  vec4 sum = vec4(0.0), sumEx = vec4(0.0), m1 = vec4(0.0), m2 = vec4(0.0);
-  float ws = 0.0, n = 0.0, best = 0.0, dlo = 1e9, dhi = 0.0;
+  vec4 sum = vec4(0.0), sumEx = vec4(0.0), m1 = vec4(0.0), m2 = vec4(0.0), own = vec4(0.0);
+  float mine = 0.0, ws = 0.0, n = 0.0, best = 0.0, dlo = 1e9, dhi = 0.0;
   float scale = u_res.x / u_rayRes.x;              // pixels of this picture to a ray's cell
   // (along the skyline a ray that ended on the land, in rain or fog, says nothing of the sky just above it, nor the
   // other way round: and a pixel the land covers only in part shows the sky's)
@@ -981,6 +1003,8 @@ void main() {
     if (c.a < 0.98 && like > 0.5) { float away = e.r / (1.0 - c.a); dlo = min(dlo, away); dhi = max(dhi, away); }
     vec2 q = d * scale;
     best = max(best, exp(-1.6 * dot(q, q)));
+    float ow = exp(-1.1 * dot(q, q)) * like;
+    own += c * ow; mine += ow;
   }
   vec4 cur = sum / ws, ex = sumEx / ws;
   m1 /= n;
@@ -1020,9 +1044,11 @@ void main() {
   hx.r = (1.0 - hc.a) * (dhi > 0.0 ? clamp(away, dlo, dhi) : away);
   // (history that had to be pulled in a long way is not of this cloud: believe the new rays sooner)
   float off = max(max(abs(h.r - hc.r), abs(h.g - hc.g)), max(abs(h.b - hc.b), abs(h.a - hc.a))) / 0.10;
-  float al = clamp(u_alpha * (0.12 + 0.88 * best) + 0.25 * min(off, 1.0), 0.0, 1.0);
+  // (a pixel with a ray of its own goes by that, not by a blur of its neighbors': else turning the head would soften the clouds)
+  vec4 seen = mix(cur, own / max(mine, 1e-4), smoothstep(0.02, 0.2, mine) * (1.0 - even));
+  float al = clamp(u_alpha * (u_floor + (1.0 - u_floor) * best) + 0.25 * min(off, 1.0), 0.0, 1.0);
   al = mix(al, mix(max(al, 0.45), 1.0, smoothstep(0.04, 0.16, max(abs(hc.a - cur.a), 0.5 * abs(h.a - cur.a)))), even);
-  o = dec(mix(hc, cur, al));
+  o = dec(mix(hc, seen, al));
   oEx = mix(hx, ex, al);
 }`;
 
@@ -1065,4 +1091,113 @@ void main() {
   float w = max(e.a, 1e-7);
   o = texelFetch(u_sum, p, 0) / w;
   oEx = vec4(e.rgb / w, 0.0);
+}`;
+
+// ------------------------------------------------------------------ at rest: finished pictures, carried along
+//
+// With the eye still the clouds are drawn as whole pictures of single moments, one after another (rest.js), and what
+// shows is the two on either side of now, each carried along the wind to this instant. First, for each: how far
+// what is seen at a spot moves in a second (shares of the picture across and up, times 64), times how much cloud
+// there is. Its smaller levels speak for the clear air beside a cloud, which the cloud's edge is about to cross.
+export const MOTION_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_pic, u_ex;
+uniform mat4 u_invVP, u_vp;
+uniform vec3 u_camPos;
+uniform vec2 u_res;                // of this map: half the picture's
+uniform float u_zOff;
+uniform vec2 u_bands[6];
+uniform vec3 u_bVel[6];            // km a second each band moves
+uniform int u_nbands;
+out vec4 o;
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res, px = 0.5 / u_res;
+  // (where two clouds overlap the nearer one speaks: its edge is the one that is seen to move)
+  float cover = 0.0, ws = 0.0, ds = 0.0;
+  for (int k = 0; k < 4; k++) {
+    vec2 q = uv + vec2(float(k & 1) - 0.5, float(k >> 1) - 0.5) * px;
+    float w = 1.0 - texture(u_pic, q).a;
+    if (w < 0.004) continue;
+    float d = max(texture(u_ex, q).r / w, 0.02), g = w / (d * d);
+    cover += w; ws += g; ds += g * d;
+  }
+  o = vec4(0.0);
+  if (ws <= 0.0) return;
+  vec4 A = u_invVP * vec4(uv * 2.0 - 1.0, 1.0, 1.0), N = u_invVP * vec4(uv * 2.0 - 1.0, -1.0, 1.0);
+  vec3 p = u_camPos + normalize(A.xyz / A.w - N.xyz / N.w) * (ds / ws);
+  float z = p.z - u_zOff, near = 1e9; int b = 0;
+  for (int k = 0; k < 6; k++) {
+    if (k >= u_nbands) break;
+    float g = max(max(u_bands[k].x - z, z - u_bands[k].y), 0.0);
+    if (g < near) { near = g; b = k; }
+  }
+  vec4 q0 = u_vp * vec4(p, 1.0), q1 = u_vp * vec4(p + u_bVel[b], 1.0);
+  if (q0.w <= 1e-4 || q1.w <= 1e-4) return;
+  float w = 0.25 * cover;
+  o = vec4((q1.xy / q1.w - q0.xy / q0.w) * 32.0 * w, 0.0, w);
+}`;
+
+export const SHOW_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_a, u_aEx, u_aMv, u_b, u_bEx, u_bMv;
+uniform vec2 u_res;
+uniform vec2 u_t;                  // seconds since the moment each one shows (the newer one's is still to come)
+uniform float u_mix;               // 0 the older .. 1 the newer
+layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 oEx;
+vec2 motion(sampler2D m, vec2 uv) {
+  vec4 s = textureLod(m, uv, 0.0);
+  if (s.w < 0.5) { vec4 c = textureLod(m, uv, 2.0); s += c * (1.0 - 2.0 * s.w) * 0.5; if (s.w < 0.1) s += textureLod(m, uv, 4.0) * 0.1; if (s.w < 0.01) s += textureLod(m, uv, 6.0) * 0.01; }
+  return s.xy / max(s.w, 1e-5) / 64.0;
+}
+// (read as sharply as it was drawn: a plain read between pixels would soften it by turns as it slides along)
+vec4 sharp(sampler2D s, vec2 uv) {
+  vec2 f = uv * u_res - 0.5, i = floor(f), t = f - i;
+  vec2 w0 = t * (-0.5 + t * (1.0 - 0.5 * t)), w1 = 1.0 + t * t * (-2.5 + 1.5 * t), w2 = t * (0.5 + t * (2.0 - 1.5 * t)), w3 = t * t * (-0.5 + 0.5 * t);
+  vec2 w12 = w1 + w2, p0 = (i - 0.5) / u_res, p3 = (i + 2.5) / u_res, p12 = (i + 0.5 + w2 / w12) / u_res;
+  vec4 c = texture(s, p12), a = texture(s, vec2(p12.x, p0.y)), b = texture(s, vec2(p0.x, p12.y)), d = texture(s, vec2(p3.x, p12.y)), e = texture(s, vec2(p12.x, p3.y));
+  float wc = w12.x * w12.y, wa = w12.x * w0.y, wb = w0.x * w12.y, wd = w3.x * w12.y, we = w12.x * w3.y;
+  vec4 lo = min(min(min(a, b), min(d, e)), c), hi = max(max(max(a, b), max(d, e)), c);
+  return clamp((c * wc + a * wa + b * wb + d * wd + e * we) / (wc + wa + wb + wd + we), lo, hi);
+}
+float carried(sampler2D pic, sampler2D ex, sampler2D mv, vec2 uv, float t, out vec4 c, out vec4 e) {
+  vec2 q = uv - motion(mv, uv) * t;
+  q = uv - motion(mv, q) * t;
+  c = sharp(pic, q); e = texture(ex, q);
+  // (what has come in over the edge of the screen since is in the other one)
+  vec2 m = min(q, 1.0 - q) * u_res;
+  return clamp(0.5 * min(m.x, m.y) + 0.75, 0.0, 1.0);
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  vec4 a, ae;
+  float wa = carried(u_a, u_aEx, u_aMv, uv, u_t.x, a, ae);
+  if (u_mix > 0.0) {
+    vec4 b, be;
+    float wb = carried(u_b, u_bEx, u_bMv, uv, u_t.y, b, be) * u_mix + 1e-4;
+    wa = wa * (1.0 - u_mix) + 1e-4;
+    float k = wb / (wa + wb);
+    a = mix(a, b, k); ae = mix(ae, be, k);
+  }
+  o = a;
+  oEx = vec4(ae.rgb, 0.0);
+}`;
+
+// The shadows on the land: the two maps on either side of now, each carried along the wind that carries its clouds
+export const SHSHOW_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_a, u_b;
+uniform vec2 u_size;
+uniform vec4 u_off;                // how far the clouds have come since the moment of each (shares of the map)
+uniform float u_mix;
+out vec4 o;
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_size;
+  // (mixed as light, not as depth: the edge of a deep cloud's shade would else sit still and then jump)
+  float a = exp(-texture(u_a, uv - u_off.xy).r), b = exp(-texture(u_b, uv - u_off.zw).r);
+  float ta = texture(u_a, uv - u_off.xy).r, tb = texture(u_b, uv - u_off.zw).r, l = mix(a, b, u_mix);
+  o = vec4(l > 2e-3 ? -log(l) : mix(ta, tb, u_mix), 0.0, 0.0, 1.0);
 }`;

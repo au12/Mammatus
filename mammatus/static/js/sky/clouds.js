@@ -3,10 +3,19 @@
 // of the scene, and asks this for a picture of the clouds each frame.
 import { loadImage } from "../engine/gl.js";
 import * as G from "./clouds-gl.js";
+import { Rest } from "./rest.js";
 
 const NZ = 64, ZTOP = 16, DZ = ZTOP / NZ, BOX = 120;
+const ZERO2 = [0, 0];
 const ZERO = { x: 0, y: 0, run: 0, dx: 1, dy: 0, sx: 0, sy: 0, vx: 0, vy: 0 };
 const R2 = [0.7548776662466927, 0.5698402909980532];          // the most even way to keep adding points to a square
+// How clouds live, at true speed: seconds a head on them takes to swell, climb and slump again (half a mile across,
+// 200 m, 50 m: eddies turn over the faster the smaller they are, their edges moving at a metre a second or a little
+// less, as those of fair-weather cumulus do); how long the noise takes to go round that thickens and thins a sheet (its wide patches, its small ones) and cirrus: a patch lasts about a twentieth of it; how fast
+// a storm's towers climb, and rain falls (km/s)
+// (LIFE: seconds from each of the simulation's moments to the next, and from the last back round to the first)
+const LIFE = [105, 105, 105, 285], ROUND = LIFE.reduce((a, b) => a + b);
+const TURN = [800, 330, 130], PATCH = [36000, 12000, 60000, 20000], CLIMB = 0.006, FALL = 0.008;
 
 // How wide the patterns are laid in a band of clouds: larger heaps in a deeper layer, larger cells in a lower one.
 // (Whole powers of two of one another, so a pattern can start over where the drift does.)
@@ -47,8 +56,8 @@ export class Clouds {
     this.lightFB = gl.createFramebuffer();
     this.lightDrift = null;
     this.lightSig0 = null; this.lightAt = 0; this.lightDue = true; this.sweeping = null;
-    this.shadeAt = 0;
     this.vp = null;
+    this.rest = new Rest(this);
   }
 
   _vol(n, d, fmt) {
@@ -64,10 +73,10 @@ export class Clouds {
   _litVol() { return this._vol(this.litN, this.litZ * 2, this.gl.RGBA8); }
 
   _prog(name, fs) { return this.r._prog(`c:${name}`, this.r.shaders.QUAD_VS, fs); }
-  // [name, vertex, fragment shader] of all but the postcard's
+  // [name, vertex, fragment shader] of all of them
   programs() {
     const S = this.shaders;
-    return Object.entries({ noise: S.NOISE3_FS, les: S.LES_FS, unpack: UNPACK_FS, sweep: S.SWEEP_FS, lit: S.LIT_FS, shade: S.SHADE_FS, march: S.MARCH_FS, gather: S.GATHER_FS }).map(([k, fs]) => [`c:${k}`, this.r.shaders.QUAD_VS, fs]);
+    return Object.entries({ noise: S.NOISE3_FS, les: S.LES_FS, unpack: UNPACK_FS, sweep: S.SWEEP_FS, lit: S.LIT_FS, shade: S.SHADE_FS, march: S.MARCH_FS, gather: S.GATHER_FS, motion: S.MOTION_FS, show: S.SHOW_FS, sum: S.SUM_FS, share: S.SHARE_FS, shshow: S.SHSHOW_FS }).map(([k, fs]) => [`c:${k}`, this.r.shaders.QUAD_VS, fs]);
   }
 
   // ---------------------------------------------------------------- the patterns
@@ -88,10 +97,12 @@ export class Clouds {
     this.noise = { tex: mk([128, 128], gl.RGBA8, 8), z: 0, fb: gl.createFramebuffer(), pics: null };
     gl.bindTexture(gl.TEXTURE_3D, this.noise.tex);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
-    this.noise.les = mk([256, 64], gl.RG8, 9);
+    this.noise.les = mk([256, 64], gl.RGBA8, 9);
     gl.bindTexture(gl.TEXTURE_3D, this.noise.les);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-    Promise.all([loadImage("img/sky/heaps.webp"), loadImage("img/sky/sheets.webp"), fetch("img/sky/heaps.json").then((r) => r.json())]).then((p) => { if (this.noise) { this.noise.pics = p; this.onPics?.(); } }, (err) => this.onFail?.(err));
+    const fetchThem = (wait) => Promise.all([loadImage("img/sky/heaps-0.webp"), loadImage("img/sky/sheets.webp"), fetch("img/sky/heaps-cut.json").then((r) => r.json())]).then((p) => { if (this.noise) { this.noise.pics = p; this.onPics?.(); } },
+      () => { if (!this.r.lost) setTimeout(() => fetchThem(Math.min(wait * 2, 60000)), wait); });          // (no connection: asked for again, now and then)
+    fetchThem(3000);
   }
 
   _raw(img) {
@@ -126,20 +137,9 @@ export class Clouds {
       return;
     }
     if (!J.pics) return;
-    const src = this._raw(J.pics[0]);
-    let p = r._use(this._prog("les", this.shaders.LES_FS));
-    gl.bindFramebuffer(gl.FRAMEBUFFER, J.fb);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-    gl.viewport(0, 0, 256, 256);
-    r._bind(p, "u_src", src);
-    gl.uniform1fv(p.uniforms.u_cut, new Float32Array(J.pics[2].flat()));
-    r._quad(p);
-    for (let z = 0; z < 64; z++) {
-      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, J.les, 0, z);
-      gl.uniform1f(p.uniforms.u_z, z);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    }
-    gl.deleteTexture(src);
+    this.cuts = J.pics[2].map((t) => new Float32Array(t.flat()));
+    this.when = null;
+    this._moment(J.les, J.fb, J.pics[0], [true, true, true, true]);
     // the four sheet patterns, a quarter of the picture each, into the four channels of one that tiles
     const flat = this._raw(J.pics[1]);
     const sheet = gl.createTexture();
@@ -149,7 +149,8 @@ export class Clouds {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-    p = r._use(this._prog("unpack", UNPACK_FS));
+    const p = r._use(this._prog("unpack", UNPACK_FS));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, J.fb);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sheet, 0);
     gl.viewport(0, 0, 1024, 1024);
     r._bind(p, "u_src", flat);
@@ -164,6 +165,57 @@ export class Clouds {
     this.noise = null;
     this.ready = true;
     this.reset = true;
+  }
+
+  // one of the simulation's moments, from its picture into its channel (or channels) of the volume
+  _moment(les, fb, pic, into) {
+    const gl = this.gl, r = this.r, src = this._raw(pic), p = r._use(this._prog("les", this.shaders.LES_FS));
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    gl.viewport(0, 0, 256, 256);
+    gl.colorMask(...into);
+    r._bind(p, "u_src", src);
+    r._quad(p);
+    for (let z = 0; z < 64; z++) {
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, les, 0, z);
+      gl.uniform1f(p.uniforms.u_z, z);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    gl.colorMask(true, true, true, true);
+    gl.deleteTexture(src);
+  }
+
+  // The other three moments of the simulation: fetched once there is a sky to look at, and only then do its clouds begin
+  // to live. (Until they are in, all four are the first.)
+  async live(at) {
+    if (this.living || !this.ready) return;
+    this.living = true;
+    try {
+      for (const k of [1, 2, 3]) {
+        const pic = await loadImage(`img/sky/heaps-${k}.webp`), gl = this.gl;
+        if (this.r.lost) return;
+        const fb = gl.createFramebuffer();
+        this._moment(this.tex.les, fb, pic, [0, 1, 2, 3].map((c) => c === k));
+        gl.deleteFramebuffer(fb);
+      }
+      this.gl.bindTexture(this.gl.TEXTURE_3D, this.tex.les);
+      this.gl.generateMipmap(this.gl.TEXTURE_3D);
+      this.when = at();
+    } catch { setTimeout(() => { this.living = false; }, 60000); }      // (they drift and turn over all the same; asked for again in a minute)
+  }
+
+  // how much of each moment shows at a time on the drift's clock, and where that puts the surface
+  _life(at) {
+    const w = [0, 0, 0, 0];
+    if (this.when == null) { w[0] = 1; return { w, cut: this.cuts[0] }; }
+    let t = (((at - this.when) % ROUND) + ROUND) % ROUND, i = 0;
+    while (i < 3 && t >= LIFE[i]) t -= LIFE[i++];
+    const f = Math.min(1, t / LIFE[i]), x = i * 4 + f * 4, a = Math.floor(x) % 16, b = (a + 1) % 16, k = x - Math.floor(x);
+    w[i] = 1 - f; w[(i + 1) % 4] = f;
+    const A = this.cuts[a], B = this.cuts[b], cut = (this._cut ||= new Float32Array(192));
+    for (let n = 0; n < 192; n++) cut[n] = A[n] + (B[n] - A[n]) * k;
+    return { w, cut };
   }
 
   // ---------------------------------------------------------------- what the shaders are told
@@ -181,9 +233,13 @@ export class Clouds {
       r._bind(p, "u_occ", r.occ[0].tex, gl.TEXTURE_3D);
       gl.uniform4f(u.u_occR, 0.5 * BOX / r.occ[0].w, 0.5 * ZTOP / r.occ[0].d, 0.5 * BOX / r.occ[1].w, 0.5 * ZTOP / r.occ[1].d);
     }
-    if (u.u_rise) gl.uniform1f(u.u_rise, w.rise || 0);
-    if (u.u_fall) gl.uniform1f(u.u_fall, w.fall || 0);
-    if (u.u_mammatus) gl.uniform1f(u.u_mammatus, w.mammatus || 0);
+    const t = w.at || 0;
+    if (u.u_rise) gl.uniform1f(u.u_rise, t * CLIMB % (25.6 * 64));
+    if (u.u_fall) gl.uniform1f(u.u_fall, t * FALL % 1920);
+    if (u.u_turn) gl.uniform3f(u.u_turn, ...TURN.map((T) => (t / T % 1) * 2 * Math.PI));
+    if (u.u_morph) gl.uniform4f(u.u_morph, ...PATCH.map((T) => t / T % 1));
+    if (u.u_when) { const l = this._life(t); gl.uniform4f(u.u_when, ...l.w); gl.uniform4fv(u.u_share, l.cut); }
+    if (u.u_mammatus) { gl.uniform1f(u.u_mammatus, w.mammatus || 0); gl.uniform2f(u.u_anvilAt, ...(w.anvilAt || ZERO2)); }
     if (u.u_ext) gl.uniform1f(u.u_ext, w.ext ?? 1);
     if (u.u_appear) gl.uniform1f(u.u_appear, w.appear ?? 1);
   }
@@ -192,7 +248,7 @@ export class Clouds {
     const gl = this.gl, u = p.uniforms, w = s.weather, nb = Math.min(6, w.bands.length);
     const bands = new Float32Array(12), drift = new Float32Array(24), dir = new Float32Array(24);
     for (let i = 0; i < nb; i++) {
-      const d = w.drift?.[i] || ZERO, t = tilesFor(w.bands[i]);
+      const d = w.drift?.[i] || ZERO, t = d.tiles || tilesFor(w.bands[i]);
       bands[i * 2] = w.bands[i][0]; bands[i * 2 + 1] = w.bands[i][1];
       drift[i * 4] = d.x; drift[i * 4 + 1] = d.y; drift[i * 4 + 2] = d.run;
       dir[i * 4] = d.dx; dir[i * 4 + 1] = d.dy; dir[i * 4 + 2] = t[0]; dir[i * 4 + 3] = t[1];
@@ -284,7 +340,7 @@ export class Clouds {
       gl.uniform1f(u.u_z0, z * DZ);
       gl.uniform1f(u.u_first, i === 0 ? 1 : 0);
       gl.uniform1f(u.u_empty, empty ? 1 : 0);
-      const bi = r._bandAt((z + 0.5) * DZ, w.bands), d = w.drift?.[bi] || ZERO, t = tilesFor(w.bands[bi] || [0, 1]);
+      const bi = r._bandAt((z + 0.5) * DZ, w.bands), d = w.drift?.[bi] || ZERO, t = d.tiles || tilesFor(w.bands[bi] || [0, 1]);
       gl.uniform4f(u.u_sDrift, d.x, d.y, d.run, 0);
       gl.uniform2f(u.u_sDir, d.dx, d.dy);
       gl.uniform2f(u.u_sTile, t[0], t[1]);
@@ -350,7 +406,7 @@ export class Clouds {
       while (J.at < J.todo.length && budget-- > 0) {
         const [bx, i, k] = J.todo[J.at++], [o, c] = J.slices[i], b = J.bands[i];
         if (last !== i) {
-          const d = w.drift?.[i] || ZERO, t = tilesFor(b);
+          const d = w.drift?.[i] || ZERO, t = d.tiles || tilesFor(b);
           gl.uniform4f(u.u_sDrift, d.x, d.y, d.run, 0);
           gl.uniform2f(u.u_sDir, d.dx, d.dy);
           gl.uniform2f(u.u_sTile, t[0], t[1]);
@@ -372,14 +428,20 @@ export class Clouds {
     return true;
   }
 
+  // For a finished picture (rest.js): true once the light is as that moment has it. Nobody sees it change (one picture goes
+  // over into the next), so it is brought up to date only every few seconds, some of it each time this is asked.
+  lightFor(s, now, baked) {
+    this.light(s, now, { baked, every: this.r.lowPower ? 12000 : 9000, calm: true });
+    return !this.sweeping && !this.job;
+  }
+
   // Keeps both kinds of light up to date, a little each frame. `all`: finish now.
-  light(s, now, { baked = false, all = false } = {}) {
+  light(s, now, { baked = false, all = false, every = this.r.lowPower ? 2400 : 1500, calm = false } = {}) {
     const low = this.r.lowPower;
     const sig = this._sigOf(s);
     // a change to be followed at once, or only the clouds' slow drift
     const changed = baked || sig !== this.lightSig0;
     this.lightSig0 = sig;
-    const every = low ? 2400 : 1500;
     if (changed || now - this.lightAt > every || !this.lightDrift) this.lightDue = true;
     if (all) { if (this.lightDue || this.sweeping) { this.sweeping = null; this.job = null; } }
     let done = false;
@@ -395,7 +457,7 @@ export class Clouds {
     // (the boxes no longer hold these bands, or lie elsewhere: draw them again now)
     if (!this.job && (!this.front || this.front.sig !== bandSig(s.weather.bands.slice(0, 6)))) this.job = this._litPlan(s);
     if (this.job) {
-      if (all || !this.front || this.front.sig !== this.job.sig) while (!this._litStep(1e9));
+      if (all || !this.front || (!calm && this.front.sig !== this.job.sig)) while (!this._litStep(1e9));
       else done = this._litStep(low ? 6 : 10) || done;
     }
     return done;
@@ -420,6 +482,7 @@ export class Clouds {
   // ---------------------------------------------------------------- the picture
   resize() {
     const r = this.r, gl = this.gl;
+    this.rest.end();
     const w = Math.max(8, Math.round(r.W * this.size)), h = Math.max(8, Math.round(r.H * this.size));
     const rw = Math.max(4, Math.round(w / this.ratio)), rh = Math.max(4, Math.round(h / this.ratio));
     if (!this.cur || this.cur.w !== rw || this.cur.h !== rh) { r._free(this.cur); this.cur = r._target(rw, rh, [gl.RGBA16F, gl.RGBA16F], "nearest"); }
@@ -446,13 +509,16 @@ export class Clouds {
       this.pic = next;
       this.hist = 0;
       r._free(this.sum); this.sum = null;
+      this.rest.drop();
     }
   }
 
-  get out() { return this.pic[this.hist]; }
+  // the picture that shows
+  get out() { return this.rest.on ? this.rest.shown || this.rest.a.pic : this.pic[this.hist]; }
 
-  // one complete picture of the clouds, small, each ray through the same spot (jit) of its own cell
-  march(s, jit, fine = 1) {
+  // One complete picture of the clouds, small, each ray through the same spot (jit) of its own cell. `turn`: which of a
+  // sequence of pictures it is
+  march(s, jit, fine = 1, turn = this.n) {
     const gl = this.gl, r = this.r, e = s.env, w = s.weather, C = this.cur;
     const p = r._use(this._prog("march", this.shaders.MARCH_FS));
     gl.bindFramebuffer(gl.FRAMEBUFFER, C.fb);
@@ -469,7 +535,7 @@ export class Clouds {
     r._bind(p, "u_sceneDepth", r.bg.tex[1]);
     gl.uniform2f(u.u_rayRes, C.w, C.h);
     gl.uniform2f(u.u_jit, jit[0], jit[1]);
-    gl.uniform1f(u.u_step, this.n % 4096);
+    gl.uniform1f(u.u_step, turn % 4096);
     gl.uniform1f(u.u_pixAngle, s.cam.fov / this.pic[0].h);
     gl.uniform1i(u.u_maxSteps, Math.round(this.maxSteps * (s.cam.cut[3] > 0.5 ? 1.2 : 1) / fine));
     gl.uniform1f(u.u_stride, fine);
@@ -490,6 +556,7 @@ export class Clouds {
   // march, and lay it into the picture
   draw(s, { moving = false, changing = false } = {}) {
     const gl = this.gl, r = this.r, e = s.env, w = s.weather;
+    this.rest.end();
     this.march(s, this.jitter());
     r._mark("cloud");
     const src = this.pic[this.hist], dst = this.pic[1 - this.hist];
@@ -512,6 +579,7 @@ export class Clouds {
     // (at rest the picture gathers many rays to a pixel; with everything on the move it keeps to the last few)
     const rays = this.ratio * this.ratio;
     gl.uniform1f(u.u_alpha, changing ? Math.min(0.9, 0.09 * rays) : moving ? Math.min(0.6, 0.05 * rays) : Math.min(0.4, 0.022 * rays));
+    gl.uniform1f(u.u_floor, changing ? 0.12 : moving ? 0.06 : 0.02);
     gl.uniform1f(u.u_box, changing ? 1.0 : moving ? 1.35 : 2.2);
     // (no film goes this far between two pictures: a leap elsewhere, and nothing of the picture so far is of use there)
     const leap = this.eye && Math.hypot(...s.cam.pos.map((x, i) => x - this.eye[i])) > 20;
@@ -530,38 +598,49 @@ export class Clouds {
     r._mark("gather");
   }
 
-  // This very moment, as finely as can be: the clouds held where they are for `rays` pictures, summed.
-  still(s, rays) {
+  // ---- one moment drawn out in full: small pictures of it, summed, then shared out
+  clearSum() {
     const gl = this.gl, r = this.r;
-    const [w, h] = [this.pic[0].w, this.pic[0].h];
-    this.sum ||= r._target(w, h, [gl.RGBA16F, gl.RGBA16F], "nearest");
+    this.sum ||= r._target(this.pic[0].w, this.pic[0].h, [gl.RGBA16F, gl.RGBA16F], "nearest");
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.sum.fb);
     gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
     gl.clearBufferfv(gl.COLOR, 1, [0, 0, 0, 0]);
-    for (let i = 0; i < rays; i++) {
-      this.march(s, this.jitter(i), 0.6);
-      const p = r._use(this._prog("sum", this.shaders.SUM_FS));
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sum.fb);
-      gl.viewport(0, 0, w, h);
-      r._bind(p, "u_cur", this.cur.tex[0]);
-      r._bind(p, "u_curEx", this.cur.tex[1]);
-      gl.uniform2f(p.uniforms.u_res, w, h);
-      gl.uniform2f(p.uniforms.u_rayRes, this.cur.w, this.cur.h);
-      gl.uniform2f(p.uniforms.u_jit, this.jit[0], this.jit[1]);
-      gl.uniform1f(p.uniforms.u_far, s.cam.far);
-      r._bind(p, "u_sceneDepth", r.bg.tex[1]);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE);
-      r._draw(p);
-      gl.disable(gl.BLEND);
-    }
-    const p = r._use(this._prog("share", this.shaders.SHARE_FS));
-    const dst = this.pic[this.hist];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb);
+  }
+  // the i-th of them
+  addTo(s, i, fine = 1) {
+    const gl = this.gl, r = this.r, { w, h } = this.sum;
+    this.march(s, this.jitter(i), fine, i);
+    const p = r._use(this._prog("sum", this.shaders.SUM_FS));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sum.fb);
     gl.viewport(0, 0, w, h);
+    r._bind(p, "u_cur", this.cur.tex[0]);
+    r._bind(p, "u_curEx", this.cur.tex[1]);
+    gl.uniform2f(p.uniforms.u_res, w, h);
+    gl.uniform2f(p.uniforms.u_rayRes, this.cur.w, this.cur.h);
+    gl.uniform2f(p.uniforms.u_jit, this.jit[0], this.jit[1]);
+    gl.uniform1f(p.uniforms.u_far, s.cam.far);
+    r._bind(p, "u_sceneDepth", r.bg.tex[1]);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    r._draw(p);
+    gl.disable(gl.BLEND);
+  }
+  share(dst) {
+    const gl = this.gl, r = this.r, p = r._use(this._prog("share", this.shaders.SHARE_FS));
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb);
+    gl.viewport(0, 0, dst.w, dst.h);
     r._bind(p, "u_sum", this.sum.tex[0]);
     r._bind(p, "u_sumEx", this.sum.tex[1]);
     r._draw(p);
+  }
+
+  // This very moment, as finely as can be, the clouds held where they are
+  still(s, rays) {
+    this.rest.end();
+    this.clearSum();
+    for (let i = 0; i < rays; i++) this.addTo(s, i, 0.6);
+    this.share(this.pic[this.hist]);
     this.reset = false;
     this.vp = s.cam.vp; this.eye = s.cam.pos;
   }

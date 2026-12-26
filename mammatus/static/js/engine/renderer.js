@@ -279,7 +279,7 @@ export class Renderer extends EventTarget {
   }
 
   requestRender() {
-    if (this._raf || this.lost || this.paused) return;
+    if (this._raf || this.lost || this.paused || (this.covered && this.frames)) return;         // (covered: a page lies over the map)
     this._raf = requestAnimationFrame((t) => this._frame(t));
   }
 

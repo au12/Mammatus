@@ -55,7 +55,7 @@ const SCHEMA = {
   skySource: oneOf("auto", "hrrr", "rrfs", "gfs", "ecmwf_ifs025", "icon_seamless", "gem_seamless"),
 };
 for (const k of ["smooth", "lightningAnim", "lowPower", "rememberView", "alerts", "lightning", "fronts", "liveClouds",
-  "particles", "cities", "counties", "realistic", "skySound", "skyNames", "skySlow", "skyFlown"]) SCHEMA[k] = bool;
+  "particles", "cities", "counties", "realistic", "skySound", "skyNames", "skySlow", "skyFlown", "skyTold"]) SCHEMA[k] = bool;
 
 export function sanitizePrefs(raw) {
   const out = {};

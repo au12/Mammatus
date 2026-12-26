@@ -11,7 +11,9 @@ self.addEventListener("install", (e) => {
 
 self.addEventListener("activate", (e) => {
   e.waitUntil((async () => {
-    for (const k of await caches.keys()) if (k.startsWith("mm-shell-") && k !== SHELL) await caches.delete(k);
+    // (the shell before this one stays: a page still open runs on it, and may yet ask for a part it hasn't loaded)
+    const old = (await caches.keys()).filter((k) => k.startsWith("mm-shell-") && k !== SHELL);
+    for (const k of old.slice(0, -1)) await caches.delete(k);
     await self.clients.claim();
   })());
 });

@@ -26,12 +26,17 @@ export class LazySky {
       if (this.app.sky === this) this.app.sky = sky;
       return sky;
     });
-    this._loading.catch(() => { this._loading = null; });   // (offline: try again next time)
+    this._loading.catch(() => {
+      this._loading = null;   // (offline: try again next time)
+      // (or the server has a newer version, without this one's parts: started anew, once, on that)
+      try { if (navigator.onLine === false || Date.now() - (+sessionStorage.getItem("mm.anew") || 0) < 60000) return; sessionStorage.setItem("mm.anew", Date.now()); } catch { return; }
+      if (this.wanted) location.reload();
+    });
     return this._loading;
   }
 
   prewarm(p) { this.load().then((s) => s.prewarm(p), () => {}); }
-  enter(p, how) { return this.load().then((s) => s.enter(p, how)); }
+  enter(p, how) { this.wanted = true; return this.load().then((s) => s.enter(p, how)); }
   travel(p, how) { return this.enter(p, how); }
   key() { return false; }
   ensure() { return Promise.resolve(); }

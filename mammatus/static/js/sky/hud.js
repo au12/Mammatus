@@ -32,7 +32,7 @@ export const Hud = {
     this.listEl = h("div", { class: "pl-list", role: "group", "aria-label": "What you can see" });
     this.whyEl = h("div", { class: "pl-why" });
     this.placeEl = h("section", { class: "sky-place panel", "aria-label": "Where you are" },
-      h("div", { class: "pl-top" }, h("button", { class: "pl-name", title: "Look somewhere else", onclick: () => this.app.search.open({ sky: true }) }, this.nameEl, h("span", { html: icon("chevron", 14) })), this.tempEl, this.starEl),
+      h("div", { class: "pl-top" }, h("button", { class: "pl-name", title: "Look somewhere else", onclick: () => (isMobile() && !this.listOpen() ? this.openList(true) : this.app.search.open({ sky: true })) }, this.nameEl, h("span", { html: icon("chevron", 14) })), this.tempEl, this.starEl),
       this.thereEl, this.sayBtn, this.listEl, this.whyEl);
     this.dieBtn = h("button", { class: "sky-die panel", title: "Take me to a sky worth seeing (R)", "aria-label": "Surprise me", onclick: () => this.surprise() }, h("span", { class: "die", html: icon("die", 21) }), h("span", { class: "lb" }, "Surprise me"));
     this.camBtn = h("button", { class: "iconbtn panel", "aria-label": "Postcard", title: "Keep this sky as a postcard (P)", html: icon("camera", 20), onclick: () => this.postcard() });
@@ -53,7 +53,7 @@ export const Hud = {
     this.altEl = this.buildAlt();
     this.sideCol = h("div", { class: "sky-column" }, this.mapBtn, this.altEl, this.sideBtn);
     this.dockEl = this.buildDock();
-    this.ui = h("div", { class: "sky-ui" },
+    this.ui = h("div", { class: "sky-ui noruler" },
       this.marksEl, this.ruler, this.layersEl, this.windEl, this.obsEl, this.meEl, this.catchEl, this.titleCard,
       h("header", { class: "sky-head" }, this.placeEl, this.dieBtn, h("div", { class: "spacer" }), this.camBtn, this.moreBtn),
       this.sideCol, this.statusEl, this.dockEl);
@@ -90,7 +90,7 @@ export const Hud = {
     this._modeShown = m;
     this.ui.classList.toggle("side", m === "side");
     this.ui.classList.toggle("up", m === "fly");
-    this.sideBtn.lastChild.textContent = m === "side" ? "Back in" : "Side view";
+    this.sideBtn.lastChild.textContent = m === "side" ? "Eye level" : "Side view";
     this.sideBtn.setAttribute("aria-pressed", String(m === "side"));
     this.renderList();          // (what the clouds hid from the ground is in sight from over them)
   },
@@ -174,7 +174,7 @@ export const Hud = {
     const mo = (id, name, ic, key) => h("button", { class: "mo", "data-id": id, title: name, onclick: () => this.goMoment(id) }, h("span", { html: icon(ic, 21) }), h("b", {}, name), h("small", { class: "num" }, ""));
     this.momentsEl = h("div", { class: "moments", role: "group", "aria-label": "Jump to" }, mo("rise", "Sunrise", "sunrise"), mo("set", "Sunset", "sunset"), mo("dark", "Stars", "stars"));
     const sp = (v, t, tip) => h("button", { "data-v": v, title: tip, onclick: () => this.setRate(v) }, t);
-    this.speedEl = h("div", { class: "speeds seg", role: "group", "aria-label": "How fast" }, sp("slow", "Slow", "A minute a second"), sp("fast", "Fast", "45 minutes a second"));
+    this.speedEl = h("div", { class: "speeds seg", role: "group", "aria-label": "How fast" }, sp("slow", "Clouds", "A minute a second"), sp("fast", "Whole day", "45 minutes a second"));
     this.strip = h("div", { class: "strip", role: "slider", tabindex: "0", "aria-label": "Time" });
     this.stripArt = h("div", { class: "art" });
     this.stripMarks = h("div", { class: "smarks", "aria-hidden": "true" });
@@ -201,7 +201,9 @@ export const Hud = {
     const end = () => {
       if (!drag) return;
       drag = false; this.dragging = false; this.strip.classList.remove("drag");
-      if (last && performance.now() - last.now < 90 && Math.abs(v) > 0.35 * HOUR && !reducedMotion()) { this.spin = { v: clamp(v, -SPIN, SPIN) }; this.kick(); }
+      // (a flick, not a hand that puts it down: that is 60 to 140 px a second at most, a flick 600 and more)
+      const px = Math.abs(v) / ((this.d1 - this.d0) / Math.max(1, this.strip.clientWidth));
+      if (last && performance.now() - last.now < 50 && px > 300 && !reducedMotion()) { this.spin = { v: clamp(v, -SPIN, SPIN) }; this.kick(); }
       else this.prefetch();
     };
     this.strip.addEventListener("pointerup", end);
@@ -339,7 +341,7 @@ export const Hud = {
     const d = this.dayOf(t), today = this.dayOf(now), tomorrow = this.dayOf(today.b + 60);
     const night = el < -8 && this.range.next;
     this.dayBtnText.textContent = this.lapse && !this.lapse.film ? (this.lapse.rate === SLOW ? "a minute a second" : "45 min a second")
-      : night && this.range.day.key === today.key ? "Tonight" : d.key === today.key ? "Today" : d.key === tomorrow.key ? "Tomorrow" : dayLabel(new Date((d.a + 12 * HOUR) * 1000), tz);
+      : this.moment === "now" && Math.abs(t - now) < 120 ? "Now" : night && this.range.day.key === today.key ? "Tonight" : d.key === today.key ? "Today" : d.key === tomorrow.key ? "Tomorrow" : dayLabel(new Date((d.a + 12 * HOUR) * 1000), tz);
     this.nowBtn.classList.toggle("on", Math.abs(t - now) > 90 && !this.lapse);
     const x = clamp((t - this.d0) / (this.d1 - this.d0), 0, 1);
     this.thumb.style.left = `${x * 100}%`;
@@ -406,16 +408,20 @@ export const Hud = {
   // where it is best. From the height you are at; in the side view, in the slice.
   async goMoment(id, { at = null, quiet = false } = {}) {
     this.closeCard();
+    const again = !!this.film && this.film.id === id;
     this.stopLapse();
     this.spin = null; this.watching = null;
     if (id !== "now") this.leaveCloser();
     const film = (this.film = { id });
-    if (id === "now") { this.setTime(Date.now() / 1000, { sweep: true }); this.moment = "now"; this.renderTime(); return; }
+    if (id === "now") { this.setTime(Date.now() / 1000, { sweep: true }); this.film = null; this.moment = "now"; this.renderTime(); return; }
+    // (tapped again while it plays: to the end of it)
+    if (again && this._until) { const t = this._until; this._until = null; this.setTime(t, { sweep: true }); this.moment = id; this.renderTime(); return; }
+    this._until = null;
     const m = this.momentAt(id, at), { lat, lon } = this.p, side = this.view.mode === "side";
     const hz = -0.27 - this.dip(), low = id !== "dark" && !m.miss;
     if (!low) {
       this.setTime(m.t, { sweep: true });
-      this.film = film;
+      this.film = null;
       this.moment = id;
       if (!side) {
         const date = new Date(m.t * 1000), s = A.sun(date, lat, lon);
@@ -445,8 +451,10 @@ export const Hud = {
     const under = hi > 0.12 ? 2.1 : mid > 0.12 ? 1.5 : -0.35;
     const rest = cross(hz - under, id === "rise", m.t - 1.5 * HOUR) || m.t;
     const span = Math.max(300, rest - start);
-    if (reducedMotion()) { this.setTime(rest, { keep: true }); this.moment = id; this.outlook(id, m.later); return; }
-    this.lapse = { film, rate: span / 12, from: start, until: rest, t: 0, wait: 0, done: () => { if (!quiet) this.outlook(id, m.later); } };
+    this._until = rest;
+    if (reducedMotion()) { this.setTime(rest, { keep: true }); this.moment = id; this.film = null; this.outlook(id, m.later); return; }
+    this.lapse = { film, rate: span / 12, from: start, until: rest, t: 0, wait: 0, done: () => { this.film = null; this._until = null; } };
+    if (!quiet) this.outlook(id, m.later, rest);         // (what to expect of it, before it is over)
     this.syncPlay();
     this.kick();
   },
@@ -460,7 +468,7 @@ export const Hud = {
   goTo(id, at = null) { this.goMoment(id, { at: at ? this.dayOf(at).a + (id === "dark" ? 12 * HOUR : 0) : Date.now() / 1000 }); },
 
   // what to expect of a sunset, a sunrise or a night of stars, once that moment's clouds are in
-  async outlook(id, later = 0) {
+  async outlook(id, later = 0, rest = 0) {
     const p = this.p, soon = id === "set" && this.t - Date.now() / 1000 < 22 * HOUR && this.t > Date.now() / 1000 - 1800 && !this.visit;
     // (tonight's sunset is judged by the same rule as the notices of good skies: by the cloud far off along the way its
     // light comes, too)
@@ -491,21 +499,22 @@ export const Hud = {
       s = all > 0.35 ? "Stars between the clouds." : mo.el > 0 && mo.illum > 0.25 ? "Clear, with a bright moon: it hides the faintest stars." : "Clear and dark: a good night for stars.";
       good = all <= 0.2 && !(mo.el > 0 && mo.illum > 0.25);
     }
-    if (s) this.say(s, 8000, good && this.app.offerGoodSkies ? this.app.offerGoodSkies(this.p) : null);
+    if (s) this.say(s, rest ? 14000 : 8000, good && this.app.offerGoodSkies ? this.app.offerGoodSkies(this.p) : null);
   },
   // resolves when the picture shows the time that was asked for
   arrived() { return new Promise((res) => { const t0 = performance.now(); const f = () => { if (!this.isOpen || performance.now() - t0 > 9000 || (this.atTarget() && !this.tAnim && !this.loading)) res(); else setTimeout(f, 60); }; f(); }); },
 
   // ---------------------------------------------------------------- playing the day
-  toggleLapse() { if (this.lapse || this.film) { this.stopLapse(); this.film = null; } else this.startLapse(); },
+  toggleLapse() { if (this.lapse) { this.stopLapse(); this.film = null; } else this.startLapse(); },
   startLapse() {
+    this.film = null;
     this.closeCard();
     this.closeDays();
     this.spin = null;
     const [lo, hi] = this.timeRange();
     if ((this.free ?? this.t) > hi - 0.5 * HOUR) this.free = lo + 3 * HOUR;
     this.free ??= this.t;
-    this.lapse = { rate: this.prefs.skySlow ? SLOW : FAST, wait: 0 };
+    this.lapse = { rate: this.prefs.skySlow !== false ? SLOW : FAST, wait: 0 };
     this.moment = null;
     this.lastInteract = performance.now();
     this.syncPlay();
@@ -525,7 +534,8 @@ export const Hud = {
     this.playBtn.setAttribute("aria-label", on ? "Pause" : "Play the day");
     if (!on) this.playBtn.classList.remove("buffering");
     this.dockEl.classList.toggle("playing", user);
-    for (const b of this.speedEl.children) b.classList.toggle("sel", b.dataset.v === (this.prefs.skySlow ? "slow" : "fast"));
+    this.ui.classList.toggle("film", on && !user);
+    for (const b of this.speedEl.children) b.classList.toggle("sel", b.dataset.v === (this.prefs.skySlow !== false ? "slow" : "fast"));
     this._timeShown = null;
     this.renderTime();
   },
@@ -554,7 +564,7 @@ export const Hud = {
     requestAnimationFrame(() => this.daysPop?.classList.add("open"));
     this._offDays = onOutside(this.daysPop, () => this.closeDays(), [this.clockBtn]);
   },
-  closeDays() { this._offDays?.(); const m = this.daysPop; this.daysPop = null; if (!m) return false; m.classList.remove("open"); setTimeout(() => m.remove(), 200); return true; },
+  closeDays() { this._offDays?.(); const m = this.daysPop; this.daysPop = null; if (!m) return false; this._putAway = performance.now(); m.classList.remove("open"); setTimeout(() => m.remove(), 200); return true; },
   goDay(o) {
     // the same time of day, on that day
     const t = (this.free ?? this.t), was = this.dayOf(t), [lo, hi] = this.timeRange();
@@ -589,7 +599,7 @@ export const Hud = {
     this.starEl.setAttribute("aria-label", saved ? "Remove from your places" : "Save this place");
     this.starEl.title = saved ? "One of your places" : "Save this place";
     const hd = this.cur?.head, date = new Date((this.t || Date.now() / 1000) * 1000), { lat, lon } = this.p;
-    this.wordsEl.textContent = hd ? skyWords(hd, A.sun(date, lat, lon).el, A.moon(date, lat, lon), { ...this.standsOut(), up: (this.altNow || 0) * 1000 }) : "Building the sky from the forecast…";
+    this.wordsEl.textContent = hd ? skyWords(hd, A.sun(date, lat, lon).el, A.moon(date, lat, lon), { ...this.standsOut(), up: (this.altNow || 0) * 1000 }) : this.failed ? "The clouds for this hour couldn't be fetched." : this.arrival || !this.visible ? "Building the sky from the forecast…" : "The clouds aren't in yet.";
     this.renderSources();
   },
   sources() {
@@ -667,7 +677,7 @@ export const Hud = {
     requestAnimationFrame(() => this.menu?.classList.add("open"));
     this._offMenu = onOutside(this.menu, () => this.closeMenu(), [this.moreBtn]);
   },
-  closeMenu() { this._offMenu?.(); const m = this.menu; this.menu = null; if (!m) return false; m.classList.remove("open"); setTimeout(() => m.remove(), 220); return true; },
+  closeMenu() { this._offMenu?.(); const m = this.menu; this.menu = null; if (!m) return false; this._putAway = performance.now(); m.classList.remove("open"); setTimeout(() => m.remove(), 220); return true; },
 
   // Nothing but the sky. While it is now, it keeps up with the clock, and the screen stays on.
   bare(on) {

@@ -64,10 +64,16 @@ class App {
     this.skies = new Skies(this);
   }
 
+  // Battery saver belongs to the device, not to the account: what was chosen on the laptop would run the phone at full detail
+  saver(on) {
+    try { if (on !== undefined) localStorage.setItem("mm.saver", on ? "1" : "0"); const v = localStorage.getItem("mm.saver"); if (v) return v === "1"; } catch { /* no storage */ }
+    return this.prefs.lowPower === true || isMobile() || isTouch();
+  }
+
   // ------------------------------------------------------------------ boot
   async boot() {
     setUnits(this.prefs.units);
-    const lowPower = this.prefs.lowPower ?? (isMobile() || isTouch());
+    const lowPower = this.saver();
     document.body.classList.toggle("low-power", lowPower);
     const canvas = $("#globe");
     this.renderer = new Renderer(canvas, { lowPower });
@@ -118,7 +124,7 @@ class App {
     if (this.prefs.fronts) this.setFronts(true);
     if (this.prefs.liveClouds !== false) this.loadLiveClouds();
     if (["point", "alert", "layer", "model", "ll", "sky", "go"].some((k) => deepLink.has(k))) this.handleDeepLink(deepLink);
-    window.addEventListener("hashchange", () => this.handleDeepLink());
+    window.addEventListener("hashchange", () => { if (performance.now() - Math.max(this._ownBack || -1e9, this._ownBackHash || -1e9) < 1000) return; this.handleDeepLink(); });
     r.requestRender();
     // hide the splash once the globe has drawn
     await new Promise((res) => { const f = () => { r.removeEventListener("frame", f); res(); }; r.addEventListener("frame", f); r.requestRender(); });
@@ -268,7 +274,7 @@ class App {
   }
   leaveSky() { if (this.sky?.isOpen && !this.sky.leaving) { this.stayQuiet = true; this.sky.exit(); setTimeout(() => { this.stayQuiet = false; }, 1300); } }
   onSky() { this.renderPlace(); this.dock?.(); }
-  onLearn() { if (this.learn.isOpen()) this._where?.told?.(); document.body.classList.toggle("learn-open", this.learn.isOpen()); this.renderPlace(); }
+  onLearn() { if (this.learn.isOpen()) this._where?.told?.(); document.body.classList.toggle("learn-open", this.learn.isOpen()); this.renderer.covered = this.learn.isOpen(); this.renderer.requestRender(); if (this.sky?.isOpen) this.sky.kick(); this.renderPlace(); }
 
   // the country (or the state) a place lies in, for the small line under its name
   landOf(p) {
@@ -407,8 +413,11 @@ class App {
     return null;
   }
   guard() { if (!this._guard && !this.sky?.isOpen && this.onTop()) { this._guard = true; history.pushState({ over: 1 }, ""); } }
+  // a step back the app takes by itself (the Sky closing): neither somebody pressing Back nor a link to an earlier view
+  ownBack() { this._ownBack = performance.now(); }
   bindBack() {
     window.addEventListener("popstate", (e) => {
+      if (performance.now() - (this._ownBack || -1e9) < 1000) { this._ownBackHash = this._ownBack; this._ownBack = 0; e.stopImmediatePropagation(); this.updateHash(); return; }
       const close = this.onTop();
       if (close) {
         e.stopImmediatePropagation();
@@ -742,7 +751,13 @@ class App {
   }
 
   // the time the map is at (ms)
-  timelineTime() { return this.layers.step()?.time?.getTime() ?? Date.now(); }
+  // the hour somebody chose on the map (ms); null at the step nearest now, which means now (the first map of a visit has a single hour, any one)
+  chosenTime() {
+    const st = this.layers.step()?.time?.getTime(), now = Date.now();
+    if (st == null || this.state.source?.type !== "model") return null;
+    const near = Math.min(...this.layers.steps.map((x) => Math.abs(x.time - now)));
+    return Math.abs(st - now) > near + 1000 ? st : null;
+  }
 
   stepBy(d) {
     const n = this.layers.steps.length;
@@ -1221,6 +1236,7 @@ class App {
       if (k === "?") { e.preventDefault(); this.go("learn"); return; }
       if (k === "m" || k === "M") { this.go("map"); return; }
       if (this.learn.isOpen()) { if (k === "Escape") this.learn.goBack(); return; }
+      if ((k === " " || k === "Enter") && e.target.closest("button, a, [role=button]")) return;          // (it presses what has the focus)
       if (this.sky?.key(e)) { e.preventDefault(); return; }
       if (k === " ") { e.preventDefault(); this.togglePlay(); }
       else if (k === "ArrowRight") { e.preventDefault(); this.stepBy(1); }

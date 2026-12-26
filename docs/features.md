@@ -108,8 +108,8 @@ Labels and map symbols are drawn on the GPU, pixel-snapped and placed with hyste
 while you pan. Nothing renders unless something changes; the globe and data field are cached so lightning and wind
 frames redraw only what moves; animation idles after 20 s on phones, caps at 30 fps in battery-saver mode or on an
 unplugged laptop, and stops entirely in the background, where nothing is downloaded or polled either. The Sky view
-measures how fast a device draws and settles on the finest picture it can keep up with; left alone it slows down, and
-its code only loads when it is opened. Live updates disconnect when the app is hidden. Frames are compact (quantized,
+measures how fast a device draws and settles on the finest picture it can keep up with; left alone it
+draws only as often as the clouds need to look smooth and sleeps in between, and its code only loads when it is opened. Live updates disconnect when the app is hidden. Frames are compact (quantized,
 delta-coded, gzip) and cached immutably.
 
 ## Keys

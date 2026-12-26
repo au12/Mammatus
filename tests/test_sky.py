@@ -1,6 +1,9 @@
 """Sky view: cloud-layer classification, box building from model cloud water, packing, and the API."""
 import gzip
+import json
 import math
+import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -220,7 +223,9 @@ import { decodeFrame, flow, mergeBands, Loader } from "%(module)s";
 const read = (p) => { const raw = fs.readFileSync(p); return decodeFrame(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)); };
 const a = read("%(a)s"), b = read("%(b)s"), c = read("%(c)s");
 const bands = mergeBands([...a.bands, ...b.bands]);
-const out = { bands, filled: Array.from(a.filled).join(""), ab: flow(a, b, bands), ba: flow(b, a, bands), aa: flow(a, a, bands), ac: flow(a, c, mergeBands([...a.bands, ...c.bands])) };
+const near = bands.map(() => [-14, 1]);          // the wind's word: roughly, not exactly, how far
+const out = { bands, filled: Array.from(a.filled).join(""), ab: flow(a, b, bands, near), ba: flow(b, a, bands, near.map((g) => g.map((x) => -x))), aa: flow(a, a, bands),
+  ac: flow(a, c, mergeBands([...a.bands, ...c.bands]), near) };
 // the loader: one fetch per frame however often it is asked for, what is wanted now ahead of what was fetched in case
 const order = [];
 globalThis.fetch = async (url) => { order.push(url); await new Promise((r) => setTimeout(r, 5)); return { ok: false, status: 404, statusText: "nope", json: async () => ({ detail: "no such hour" }) }; };
@@ -258,11 +263,12 @@ def test_browser_follows_clouds_between_hours(tmp_path):
     # an hour of the demo's drift moves the fields 6 cells east-west and 1.5 north-south (3 km cells)
     (lx, ly), (hx, hy) = out["ab"]
     assert abs(abs(lx) - 18.0) < 2.5 and abs(abs(ly) - 4.5) < 2.5
-    assert abs(abs(hx) - 18.0) < 2.5
+    assert abs(abs(hx) - 18.0) < 4.5       # (smooth high cloud lines up nearly as well where the wind says)
     # backwards it is the same journey the other way, and a frame against itself (or against a clear sky) stays put
     assert out["ba"][0][0] == pytest.approx(-lx, abs=1.5) and out["ba"][0][1] == pytest.approx(-ly, abs=1.5)
     assert out["aa"] == [[0, 0], [0, 0]]
-    assert all(v == [0, 0] for v in out["ac"])
+    # with nothing to match it is the wind that says
+    assert all(v == [-14, 1] for v in out["ac"])
     assert out["status"] == [404] * 8
     assert sorted(out["fetched"]) == [1, 2, 3, 4, 5, 6, 7] and out["fetched"].index(7) == 4      # four under way, then the wanted one
 
@@ -411,3 +417,36 @@ def test_every_release_has_notes():
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() and not out.stdout.lstrip().startswith("## ")
     assert f"## {v}" not in out.stdout and "\n## " not in out.stdout
+
+
+def test_clouds_drift_evenly_whichever_way_the_wind_blows(tmp_path):
+    """Up to 2.0.0 a cloud blown west or south was kept a hundred thousand kilometres off, where the graphics' numbers are eight
+    metres apart: it stood and jumped. And with time run backward the wind's direction ran away from the wind."""
+    script = tmp_path / "drift.mjs"
+    js = (Path(__file__).parents[1] / "mammatus/static/js").as_uri()
+    script.write_text(f"""
+      globalThis.window = globalThis; globalThis.matchMedia = () => ({{ matches: false, addEventListener() {{}} }}); globalThis.addEventListener = () => {{}};
+      globalThis.document = {{ addEventListener() {{}}, body: {{ classList: {{ contains: () => false }} }}, documentElement: {{ style: {{}} }} }};
+      const {{ SkyView }} = await import("{js}/sky/view.js");
+      const N = 40, NZ = 64, band = [[1, 2]], out = [];
+      for (const [u, v] of [[9, 4], [-9, 4], [9, -4], [-9, -4], [-14, 0]]) {{
+        const f = {{ vol: new Float32Array(1), winds: new Map([["1|2", [u, v]]]) }}, S = Object.create(SkyView.prototype);
+        S.bandDrift = [];
+        let was = S.stepDrift(0, band, f, null, 0)[0], worst = 0, far = 0;
+        for (let i = 0; i < 4000; i++) {{
+          const d = S.stepDrift(0.5, band, f, null, 0)[0];
+          let x = Math.fround(d.x) - Math.fround(was.x), y = Math.fround(d.y) - Math.fround(was.y);
+          if (Math.abs(x) < 100 && Math.abs(y) < 100) worst = Math.max(worst, Math.hypot(x - u * 0.0005, y - v * 0.0005) * 1000);
+          far = Math.max(far, Math.abs(d.x), Math.abs(d.y)); was = d;
+        }}
+        for (let i = 0; i < 200; i++) S.stepDrift(-1.5, band, f, null, 0);
+        const d = S.bandDrift[0]; out.push([worst, far, d.dx * u + d.dy * v]);
+      }}
+      console.log(JSON.stringify(out));
+    """)
+    r = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-800:]
+    for worst, far, along in json.loads(r.stdout):
+        assert worst < 0.5, "metres off the wind in half a second"
+        assert far < 30000
+        assert along > 0, "still combed along the wind"

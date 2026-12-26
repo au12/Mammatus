@@ -127,3 +127,19 @@ def test_the_pace_settles_and_stays(tmp_path):
     late = [c for c in r["slow"]["changes"] if c[0] > 45000]
     assert len(late) <= 1, "it doesn't swing between two levels"
     assert r["hopeless"]["level"] == 0 and not r["hopeless"]["changes"]
+
+
+def test_a_screen_of_thirty_a_second_is_not_a_slow_device(tmp_path):
+    """An iPhone saving power shows thirty pictures a second, whatever is drawn. That is asked about, not taken for slowness;
+    and where nobody says how long the graphics took, the finest levels are left alone."""
+    r = run(tmp_path, """
+      const { Pace, LEVELS } = await import(`${JS}/sky/pace.js`);
+      const live = (start, cap, vsync, cost, ms) => { const p = new Pace(start, cap); let beat = 16.7, t = 0, asked = 0, low = start;
+        p.ask = () => { asked++; beat = vsync; };          // (view.js: five frames with nothing drawn)
+        while (t < ms) { t += Math.max(vsync, Math.ceil(cost(p.level) / vsync) * vsync); p.frame(t, true, null, beat); low = Math.min(low, p.level); }
+        return { level: p.level, low, asked }; };
+      console.log(JSON.stringify({ saving: live(3, 4, 33.4, () => 8, 60000), slow: live(4, 4, 16.7, (v) => 8 + 6 * v, 60000), quick: live(2, 4, 16.7, () => 5, 90000), top: LEVELS.length - 1 }));
+    """)
+    assert r["saving"]["low"] == 3 and r["saving"]["asked"] == 1
+    assert r["slow"]["level"] <= 1
+    assert r["quick"]["level"] == 4 < r["top"]

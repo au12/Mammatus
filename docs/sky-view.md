@@ -23,7 +23,7 @@ forecast. It opens at your place, now.
 - **You are the balloon.** The scale at the right runs from the ground to 43,000 feet, with the cloud layers marked on
   it. Tap *Fly* and you rise over the lowest clouds; drag the balloon to stop under a cloud, inside it, or above it.
 - **Side view** takes a long step back and cuts the air open: every layer named beside a ruler, the freezing level, the
-  wind at each height, and your balloon where you left it. *Back in* puts you exactly where you were.
+  wind at each height, and your balloon where you left it. *Eye level* puts you exactly where you were.
 - Nothing forgets: height, direction, zoom and hour stay as they were through every button.
 - Panels fade while you move or play. *Just the sky* in the ⋯ menu hides them all, follows the clock, and keeps the
   screen awake: a window for a spare screen.
@@ -34,7 +34,7 @@ forecast. It opens at your place, now.
 
 The strip along the bottom is the day in the colors its sky will have, with the sun's path across it and the
 hours of rain marked. Drag along it, or press play: a minute a second, where clouds are at their most beautiful, or
-the whole day in half a minute. The day's name opens the ten days of the forecast.
+the whole day in half a minute. Wherever you stop, time runs on from there at its own pace. The day's name opens the ten days of the forecast.
 
 **Sunrise**, **Sunset** and **Stars** are always there. Sunset is played, not jumped to: it runs through the color and
 rests where that is best, and says beforehand what to expect. From up high the sun sets later, and it says by how much.
@@ -120,8 +120,10 @@ wheel run faster, and then the line under the clock says how much.
 ## On a slow device
 
 The view measures how long a picture takes, as long as you watch, and settles on the finest of eight levels it can keep up with: fewer steps
-through the clouds first, then fewer pixels. It remembers the level that worked. Left alone, it slows down, and
-after half an hour (sooner on a battery) holds the picture still. *Settings → Battery saver* starts it at the lightest level.
+through the clouds first, then fewer pixels. It remembers the level that worked. Where a browser doesn't say how long the graphics took (every phone, Firefox, Safari)
+it stops short of the finest, so there is time left over for the device to stay cool. Left alone, it draws as often as the clouds
+need to look smooth, from ten to twenty times a second, and sleeps in between; after half an hour (ten minutes on a battery, five on a phone) it holds the picture still.
+Under *Learn*, *Settings* and any other page that hides it, it draws nothing. *Settings → Battery saver* starts it at the lightest level.
 
 With *Classic* or *Dark* as the map's base there are no satellite photos under the sky: the land keeps its shape
 and takes its color from NASA's Blue Marble.
@@ -139,13 +141,17 @@ and takes its color from NASA's Blue Marble.
   warm moist air rising off sunlit ground until it condenses, run once and shipped with the app
   ([tools/clouds](../tools/clouds)). The cells and rolls of layered clouds come from another, cirrus from ice drawn out by
   the wind. Coverage, base, top and kind come from the forecast, and everything slides with the wind of its own height,
-  so nothing smears however long you watch.
+  so nothing smears however long you watch. The clouds live while they drift: four moments of the simulation, a minute and
+  a half apart, go over into one another, so the heads of a cumulus swell, lean and sink as they did there, each in its own
+  time. Layers change more slowly, and cirrus hardly at all.
 - **The picture of them.** The shapes round you are kept in boxes of three sizes that travel with the clouds, as the
   distance to the nearest cloud's surface, and beside them how much sun and open sky reaches each spot. Each frame one
   complete, small picture is drawn: every ray walks up to a surface and takes short steps from there, so one ray alone is already right, not a
   noisy guess. Those pictures, each through a slightly different spot of every pixel, are gathered into one at full
-  size that follows the camera and the wind. It is the same moving and still. (Until 1.7 a quarter of the pixels were
-  guessed at each frame, which is where the grain came from.)
+  size that follows the camera and the wind. (Until 1.7 a quarter of the pixels were
+  guessed at each frame, which is where the grain came from.) When you stand still, there is more time for each: whole
+  pictures of single moments, one to every second or two, each from many times the rays. Each is carried along the wind to the next
+  and fades into it on the way, so the clouds glide instead of shimmering, for a fraction of the work.
 - **The light** is a physical atmosphere (transmittance, multiple-scattering and sky-view lookups after Hillaire),
   with an exposure and a white balance that adapt to the light the way an eye does; high up they go by the sunlit cloud tops below, not by the dark sky overhead.
 - **The land.** The first time a place is opened the server fetches about 75 open elevation tiles
